@@ -159,7 +159,9 @@ export class StreamingView {
     dispose() { cancelAnimationFrame(this.scheduled); this.resize.disconnect(); this.observer.disconnect(); for (const node of this.nodes.values()) node.dispose?.(); this.nodes.clear(); this.root.replaceChildren(); }
 }
 
-/** Keep a measured placeholder while the final author document loads in its own runtime. */
+export const authorFrameReadyEvent = 'tipsy-author-frame-ready';
+
+/** 在互动页面可用前保留占位，不等待图片等外部资源全部下载。 */
 export function mountAuthorLoading(
     frame: HTMLIFrameElement,
     targets: Array<{ key: string; selector: string }> = [],
@@ -184,18 +186,24 @@ export function mountAuthorLoading(
         if (disposed) return;
         disposed = true;
         frame.removeEventListener('load', ready);
+        frame.removeEventListener(authorFrameReadyEvent, ready);
         view.dispose(); placeholder.remove();
         wrapper.style.overflow = '';
         frame.style.position = ''; frame.style.inset = ''; frame.inert = false;
     };
+    let revealing = false;
     const ready = () => {
-        if (!frame.getAttribute('srcdoc') && !frame.getAttribute('src')) return;
+        if (disposed || revealing || !frame.getAttribute('srcdoc') && !frame.getAttribute('src')) return;
+        revealing = true;
         frame.removeEventListener('load', ready);
+        frame.removeEventListener(authorFrameReadyEvent, ready);
         requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (disposed) return;
             const restore = preserveReadingAnchor(wrapper); dispose(); restore();
             onReady?.();
         }));
     };
     frame.addEventListener('load', ready);
+    frame.addEventListener(authorFrameReadyEvent, ready);
     return { wrapper, dispose };
 }

@@ -3,7 +3,7 @@ import { storySpeakerName } from '../core/story-identity';
 import { formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
 import { appendRuntimeDiagnostic } from './runtime-diagnostics';
 import { loadGallery, installGallery, galleryMarkup } from './gallery-runtime';
-import { StreamingView, mountAuthorLoading } from '../shell/streaming-view';
+import { StreamingView, mountAuthorLoading, authorFrameReadyEvent } from '../shell/streaming-view';
 import { preserveReadingAnchor, observeComponentSizes, rememberComponentSize } from '../shell/stream-layout';
 import { resolveReplyJumpMode, type ReplyJumpMode } from '../shell/reading-navigation';
 import type { SessionResources } from './session-resources';
@@ -525,6 +525,7 @@ function reportReplyPosition() {
     const targetId = readingReplyId ?? lastMessage?.id;
     const row = targetId ? rows.get(targetId) : undefined;
     const loaded = row && [...row.element.querySelectorAll('iframe')].every(frame => {
+        if (loadedMessageFrames.has(frame)) return true;
         try { return frame.contentDocument?.readyState === 'complete'; } catch { return true; }
     });
     const rect = row?.element.getBoundingClientRect();
@@ -578,10 +579,17 @@ async function finishStartupForSync(bindingToken: string) {
             const observer = new MutationObserver(() => check());
             const check = () => {
                 const pending = [...children].filter(frame => frame.classList.contains('compat-message-frame') && frame.isConnected && !loadedMessageFrames.has(frame));
-                for (const frame of pending) if (!observed.has(frame)) { observed.add(frame); frame.addEventListener('load', check); }
+                for (const frame of pending) if (!observed.has(frame)) {
+                    observed.add(frame);
+                    frame.addEventListener('load', check);
+                    frame.addEventListener(authorFrameReadyEvent, check);
+                }
                 if (pending.length && bindingToken === token) { startupStage(`等待角色页面载入：${pending.length} 个互动界面`); return; }
                 observer.disconnect();
-                for (const frame of observed) frame.removeEventListener('load', check);
+                for (const frame of observed) {
+                    frame.removeEventListener('load', check);
+                    frame.removeEventListener(authorFrameReadyEvent, check);
+                }
                 resolve();
             };
             observer.observe(root, { childList: true, subtree: true });
@@ -2562,7 +2570,7 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     const vueRuntime = `${authorBrowserRuntime}<script src="${vueBrowserRuntimeUrl}"></script>`;
     const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>@layer tipsy-reader {:where(html){font-size:16px;-webkit-text-size-adjust:100%;text-size-adjust:100%}:where(body){margin:0;background:transparent;color:var(--reader-text,#252d3b);font-family:var(--reader-font,system-ui);font-size:var(--reader-size,16px);line-height:var(--reader-leading,1.9);overflow-wrap:normal;overflow-x:hidden}:where(body > *){min-width:0}}</style>${bootstrap}${vueRuntime}${importMap(script?.content ?? html)}`;
     const content = script ? `<script type="module" onerror="parent.__compatScriptDone('${id}','脚本模块加载失败')">\n${escapeScript(script.content)}\n;await __compatReady();parent.__compatScriptDone(${safeJson(id)});</script>` : html;
-    const ready = script ? '' : `<script>window.addEventListener('DOMContentLoaded',()=>{__compatReady().catch(__compatReport);(${observeFrameHeight.toString()})(height=>parent.__compatResize(${safeJson(id)},height),parent);},{once:true});</script>`;
+    const ready = script ? '' : `<script>window.addEventListener('DOMContentLoaded',()=>{__compatReady().then(()=>parent.__compatMessageReady(${safeJson(id)})).catch(__compatReport);(${observeFrameHeight.toString()})(height=>parent.__compatResize(${safeJson(id)},height),parent);},{once:true});</script>`;
     if (script) {
         frame.srcdoc = `<!doctype html><html><head>${head}</head><body>${content}</body></html>`;
     } else if (/<script\b/i.test(content) && needsAuthorWindowAdapt(content)) {
@@ -2574,8 +2582,11 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     }
     children.add(frame);
     if (!script) messageFrames.set(id, frame);
-    frame.addEventListener('load', () => {
-        if (!frame.getAttribute('srcdoc')) return;
+    let readyDocument: Document | undefined;
+    const onReady = () => {
+        const currentDocument = frame.contentDocument;
+        if (!frame.getAttribute('srcdoc') || !currentDocument || readyDocument === currentDocument) return;
+        readyDocument = currentDocument;
         loadedMessageFrames.add(frame);
         films.sync();
         requestAnimationFrame(() => films.sync());
@@ -2583,7 +2594,9 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
         if (readingPresentation && frame.contentDocument) applyReadingPresentation(readingPresentation, frame.contentDocument);
         if (!script) void emit(iframeEvents.MESSAGE_IFRAME_RENDER_ENDED, frame.id).catch(error => diagnostic('前端界面渲染完成', error));
         if (!script && initialized && floor !== undefined) void emit(events.MESSAGE_RENDERED, floor).catch(error => diagnostic('消息渲染事件', error));
-    });
+    };
+    frame.addEventListener('load', onReady);
+    frame.addEventListener(authorFrameReadyEvent, onReady);
     return frame;
 }
 const scriptJobs = new Map<string, { resolve(): void; reject(error: Error): void }>();
@@ -3140,6 +3153,8 @@ function disposeRow(element: HTMLElement) {
 }
 Object.assign(globals, { __compatInstall: installApi, __tipsyHostContext: context,
     __compatScriptDone: (id: string, error?: string) => { const job = scriptJobs.get(id); scriptJobs.delete(id); if (error) job?.reject(new Error(error)); else job?.resolve(); },
+    // DOM 与初始化回调就绪即可使用，图片、音频和嵌套页面不应阻塞整个会话。
+    __compatMessageReady: (id: string) => messageFrames.get(id)?.dispatchEvent(new Event(authorFrameReadyEvent)),
     __compatMeasureComponents: (values: Array<{ key: string; width: number; height: number }>) => values.forEach(value => rememberComponentSize(value.key, value.width, value.height)),
     __compatResize: publishFrameSize,
 });
