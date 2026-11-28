@@ -150,7 +150,7 @@ export function StorySaveDialog({ anchor, mode, onClose, onOpened, onExported, s
                         <li>续写预设：{activePreset.name}。卡片要求的世界书或扩展需在馆藏中准备好。</li>
                         {missing.length > 0 && <li>馆藏缺少世界书：{missing.join('、')}。</li>}
                         <li>{data.variableReplies ? `读到 ${data.variableReplies} 个回复版本带有变量。` : '未读到逐回复变量。'}{Object.keys(data.variables).length ? '已读取会话变量。' : ''}</li>
-                        <li>世界书计时会重新开始。{data.hasOtherMetadata ? '这个文件里的其他扩展状态不随聊天恢复。' : ''}</li>
+                        <li>世界书计时会重新开始。{data.chatMetadata ? '文件里的扩展状态（柏宝书记忆等）会随聊天迁移。' : ''}</li>
                     </ul>
                 </>}
             </> : <div className="ttm-story-save-target">
