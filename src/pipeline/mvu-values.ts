@@ -1,4 +1,5 @@
 import JSON5 from 'json5';
+import { jsonrepair } from 'jsonrepair';
 import { parse as parseYaml } from 'yaml';
 
 const forbiddenKeys = new Set(['__proto__', 'prototype', 'constructor']);
@@ -25,10 +26,45 @@ export function mvuJsonValue(value: any, ancestors = new Set<object>(), depth = 
     } finally { ancestors.delete(value); }
 }
 
+/** 仅修复完整数据的标点和外层数组，截断的字符串、容器和值不能猜测补齐。 */
+function canRepairMvuJson(content: string): boolean {
+    const stack: string[] = [];
+    let quote = '', escaped = false, lineComment = false, blockComment = false, previous = '';
+    for (let index = 0; index < content.length; index++) {
+        const char = content[index];
+        if (lineComment) { if (char === '\n') lineComment = false; continue; }
+        if (blockComment) { if (char === '*' && content[index + 1] === '/') { blockComment = false; index++; } continue; }
+        if (quote) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === quote) { quote = ''; previous = 'value'; }
+            continue;
+        }
+        if (char === '/' && content[index + 1] === '/') { lineComment = true; index++; continue; }
+        if (char === '/' && content[index + 1] === '*') { blockComment = true; index++; continue; }
+        if (/\s/.test(char)) continue;
+        if (char === '"' || char === "'") { quote = char; continue; }
+        if (char === '{' || char === '[') stack.push(char === '{' ? '}' : ']');
+        else if (char === '}' || char === ']') {
+            if (previous === ':' || stack.pop() !== char) return false;
+        } else if (char === ',' && previous === ':') return false;
+        if (stack.length > 128) return false;
+        previous = char;
+    }
+    return !quote && !blockComment && !stack.length && ['}', ']', ','].includes(previous);
+}
+
 export function parseMvuStructuredValue(text: string): any {
     const content = text.trim().replace(/^```(?:json5?|ya?ml)?\s*/i, '').replace(/\s*```$/, '').trim();
     try { return JSON5.parse(content); }
-    catch { return parseYaml(content, { maxAliasCount: 100 }); }
+    catch {
+        const complete = canRepairMvuJson(content);
+        if (/^[\[{]/.test(content) && !complete) throw new Error('变量更新内容不完整，请检查字符串、括号或缺失的值');
+        if (complete) {
+            try { return JSON.parse(jsonrepair(content)); } catch { /* 非 JSON 数据继续尝试 YAML。 */ }
+        }
+        return parseYaml(content, { maxAliasCount: 100 });
+    }
 }
 
 const numericFunctions = [

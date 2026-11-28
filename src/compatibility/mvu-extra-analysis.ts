@@ -15,6 +15,11 @@ import { showNotification } from '../store/notification-store';
 const matches = (regex: RegExp | undefined, text: string) => { if (!regex) return true; regex.lastIndex = 0; return regex.test(text); };
 let activeAnalyses = 0;
 let preparationQueue: Promise<void> = Promise.resolve();
+class MvuAnalysisResultError extends Error {
+    constructor(error: unknown) {
+        super(`已收到变量解析回复，但处理失败；已停止自动重试，避免继续消耗额度：${error instanceof Error ? error.message : String(error)}`);
+    }
+}
 const responseSchema = { type: 'object', properties: { analysis: { type: 'string' }, json_patch: { type: 'array', items: { type: 'object',
     properties: { op: { type: 'string' }, path: { type: 'string' }, from: { type: 'string' }, value: {} }, required: ['op', 'path'] } },
     }, required: ['analysis', 'json_patch'] };
@@ -31,7 +36,8 @@ export function normalizeExtraAnalysisResult(result: string | Partial<Completion
     if (patchesInBody.some(block => !block.closed)) throw new Error('额外模型的 JSONPatch 标签不完整');
     if (commands.commands.length || patchesInBody.some(block => !block.discarded)) return `<UpdateVariable>${body}</UpdateVariable>`;
     const parsed = mvuJsonValue(parseMvuStructuredValue(body));
-    const patches = Array.isArray(parsed) ? parsed : parsed.json_patch ?? parsed.patch ?? parsed.operations;
+    const patches = Array.isArray(parsed) ? parsed : parsed?.json_patch ?? parsed?.patches ?? parsed?.patch ?? parsed?.operations
+        ?? (typeof parsed?.op === 'string' && typeof parsed.path === 'string' ? [parsed] : undefined);
     if (!Array.isArray(patches)) throw new Error('额外模型未返回变量更新命令或 JSONPatch 数组');
     const analysis = !Array.isArray(parsed) && typeof parsed.analysis === 'string' ? parsed.analysis : '';
     // Formatted output includes author-visible analysis as well as operations.
@@ -108,6 +114,7 @@ export async function analyzeMvuReply(text: string, variables: Record<string, un
             preparationQueue = new Promise<void>(resolve => { releasePreparation = resolve; });
             await previous;
             let generation_id = `mvu:${crypto.randomUUID()}`;
+            let responseReceived = false;
             try {
                 attemptSignal.throwIfAborted();
                 // Author callbacks receive request data, never the user's stored connection key.
@@ -127,6 +134,7 @@ export async function analyzeMvuReply(text: string, variables: Record<string, un
                         whitelist: String(settings['mvu.whitelist'] ?? ''), blacklist: String(settings['mvu.blacklist'] ?? ''),
                         characterWhitelist: String(settings['mvu.character_whitelist'] ?? ''), characterBlacklist: String(settings['mvu.character_blacklist'] ?? '') };
                 } });
+                responseReceived = true;
                 attemptSignal.throwIfAborted();
                 const finished = await commandCompatibilityRuntime('finishHelperGeneration', [generation_id, result], true);
                 attemptSignal.throwIfAborted();
@@ -141,25 +149,34 @@ export async function analyzeMvuReply(text: string, variables: Record<string, un
                 stopHelperGeneration(generation_id, state.activeChatId);
                 await commandCompatibilityRuntime('cancelHelperGeneration', [generation_id]).catch(() => {});
                 attemptSignal.throwIfAborted();
+                if (responseReceived) throw new MvuAnalysisResultError(error);
                 throw error;
             } finally { releasePreparation(); }
         };
         const count = Math.max(1, Math.min(10, Math.floor(Number(settings['mvu.attempts'] ?? 3))));
-        const parallel = async () => {
+        const parallel = async (attempts = count) => {
             const group = new AbortController();
             const combined = AbortSignal.any([signal, group.signal]);
-            const requests = Array.from({ length: count }, () => attempt(combined));
+            const requests = Array.from({ length: attempts }, () => attempt(combined));
             try { return await Promise.any(requests); }
             catch (error) { signal.throwIfAborted(); throw error instanceof AggregateError ? error.errors.at(-1) : error; }
             finally { group.abort(new DOMException('已选出结果，取消同批请求', 'AbortError')); await Promise.allSettled(requests); }
         };
         if (settings['mvu.request_mode'] === '同时请求多次') return await parallel();
         if (settings['mvu.request_mode'] === '先请求一次, 失败后再同时请求多次') {
-            try { return await attempt(signal); } catch { signal.throwIfAborted(); return await parallel(); }
+            try { return await attempt(signal); } catch (error) {
+                signal.throwIfAborted();
+                if (error instanceof MvuAnalysisResultError || count <= 1) throw error;
+                return await parallel(count - 1);
+            }
         }
         let lastError: unknown;
         for (let index = 0; index < count; index++) {
-            try { return await attempt(signal); } catch (error) { signal.throwIfAborted(); lastError = error; }
+            try { return await attempt(signal); } catch (error) {
+                signal.throwIfAborted();
+                if (error instanceof MvuAnalysisResultError) throw error;
+                lastError = error;
+            }
         }
         throw lastError;
     } catch (error) {

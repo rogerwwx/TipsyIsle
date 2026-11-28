@@ -75,7 +75,7 @@ export const settingsFieldLabels: Record<string, Partial<SchemaFieldDescriptor>>
     'mvu.preset': help('解析使用的预设', '填写已导入预设的完整名称；in_use 表示当前预设。只在选择“使用其他预设”时使用。'),
     'mvu.history': help('解析时发送的最近消息数', '解析模型会参考这些最近消息及当前变量状态。更多历史会增加请求用量。'),
     'mvu.max_tokens': help('解析回复长度上限', '为变量说明和更新指令保留的最大 Token 数。过低可能造成更新内容被截断。'),
-    'mvu.request_mode': help('失败重试与并行方式', '通常保留依次请求即可。并行请求可能同时产生多份费用，只采用首个有效结果。'),
+    'mvu.request_mode': help('失败重试与并行方式', '网络请求失败时按所选方式重试；收到回复后的格式或校验错误会停止自动重试。并行请求可能同时产生多份费用，只采用首个有效结果。'),
     'mvu.attempts': help('最多请求次数', '依次模式为尝试次数；并行模式可能同时请求多次。数值越大，潜在用量越高。'),
     'mvu.disable_thinking': help('关闭解析模型推理', '向接口发送关闭推理的请求参数，仅在接口支持时生效。'),
     'mvu.pseudo_stream': help('解析请求使用流式传输', '兼容作者所说的“假流式”：接收时使用流式连接，收到完整内容后再统一解析变量。'),
