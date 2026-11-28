@@ -1,6 +1,8 @@
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
+import _ from 'lodash';
 import { normalizeChatPayload } from '../pipeline/normalizer';
 import { normalizeMvuVariables } from '../pipeline/mvu-data';
+import { internalKeys } from '../compatibility/chat-message-codec';
 import type { ArchivedChat } from '../store/chat-archives';
 import type { BranchState } from '../store/branch-state';
 import { swipeId } from '../store/chat-tree';
@@ -18,11 +20,13 @@ const pick = (value: unknown, keys: string[]) => Object.fromEntries(keys.filter(
 type Continuation = NonNullable<ArchivedChat['continuation']>;
 const sensitive = /^(?:api[-_ ]?key|api[-_ ]?token|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|authorization|password|apikeys|secrets?)$/i;
 const storySettings = /^(?:sampler\.|lorebook\.|mvu\.(?:mode|automatic|update_chat|sendas_assistant|prompt_strategy|random_header|disable_thinking|pseudo_stream)$)/;
+// Host-owned keys that must not leak from an imported file into plugin-visible state.
+const unsafeKeys = new Set(['__proto__', 'constructor', 'prototype']);
 
 export interface TavernStory {
     kind: 'tavern'; fingerprint: string; characterName: string; userName: string;
     messages: ChatMessageNode[]; variables: Bag; variableReplies: number; candidates: number;
-    quickReply?: Bag; hasOtherMetadata: boolean;
+    quickReply?: Bag; chatMetadata?: Bag;
 }
 export interface TipsyStory {
     kind: 'tipsy'; fingerprint: string; chat: ArchivedChat; character: NormalizedCharacterCard;
@@ -61,8 +65,13 @@ async function fingerprint(bytes: Uint8Array<ArrayBuffer>) {
     return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
+/** Keep every extension field; drop only host-owned or unsafe keys. Cloned so merged copies never alias. */
+const importExtra = (value: unknown): Bag => structuredClone(Object.fromEntries(Object.entries(object(value))
+    .filter(([key]) => !unsafeKeys.has(key) && !internalKeys.has(key))));
+
 function readTavern(source: string, hash: string): TavernStory {
     const rows: Bag[] = [];
+    const sourceRows: { extra: Bag; swipeExtras: Bag[] }[] = [];
     let header: Bag = {};
     let foundHeader = false;
     let characterName = '';
@@ -90,17 +99,29 @@ function readTavern(source: string, hash: string): TavernStory {
             if (Object.keys(value).length) variableReplies++;
             return normalizeMvuVariables(value).variables;
         });
+        // Message-level extra is the live state of the selected swipe; swipe_info[i].extra is
+        // the per-swipe snapshot. Reasoning stays swipe-scoped and never crosses swipes.
+        const messageExtra = importExtra(row.extra);
+        const sharedExtra = { ...messageExtra }; delete sharedExtra.reasoning;
+        sourceRows.push({ extra: object(row.extra), swipeExtras: swipes.map((_, i) => object(object(row.swipe_info?.[i]).extra)) });
         rows.push({ uid: `msg_${crypto.randomUUID()}`, mes: row.mes, name: row.name,
             is_user: row.is_user === true, send_date: typeof row.send_date === 'number' && Number.isFinite(new Date(row.send_date).getTime()) ? new Date(row.send_date).toISOString() : row.send_date,
             swipes, swipe_id: selected, variables, variables_initialized: row.variables_initialized,
-            extra: pick(row.extra, ['reasoning', 'bias', 'type']), swipe_info: swipes.map((_, i) => {
+            extra: messageExtra, swipe_info: swipes.map((_, i) => {
                 const info = object(row.swipe_info?.[i]);
-                return { ...pick(info, ['send_date']), ...pick(info.extra, ['reasoning', 'bias', 'type']), ...pick(info, ['reasoning']) };
+                const swipeExtra = importExtra(info.extra);
+                delete swipeExtra.variables;
+                const base = i === selected ? { ...swipeExtra, ...sharedExtra } : { ...sharedExtra, ...swipeExtra };
+                return { ...pick(info, ['send_date']), ...base, ...pick(info, ['reasoning']) };
             }), hidden: row.is_system === true || row.is_hidden === true });
     }
     if (!rows.length) throw new Error('没有读到聊天消息。请在酒馆中选择「导出为 JSONL」。');
     const metadata = object(header.chat_metadata);
     const variables = normalizeMvuVariables(object(metadata.variables)).variables;
+    // Chat-level extension metadata (baibai_book summaries forest, bundle refs, …) travels with the chat.
+    const chatMetadata = importExtra(metadata);
+    for (const key of ['variables', 'quickReply', 'integrity']) delete chatMetadata[key];
+    for (const key of Object.keys(chatMetadata)) if (key.startsWith('tipsy_')) delete chatMetadata[key];
     const messages = normalizeChatPayload(rows);
     for (const [index, message] of messages.entries()) {
         message.isHidden = rows[index].hidden;
@@ -113,10 +134,34 @@ function readTavern(source: string, hash: string): TavernStory {
         message.extra = { ...message.extra, ...(last ? { chatVariables: variables } : {}), variables: active,
             swipeVariables: Object.fromEntries(Object.entries(bySwipe).filter(([, value]) => Object.keys(object(value)).length)) };
     }
+    validateImportExtras(sourceRows, messages, metadata, chatMetadata);
     return { kind: 'tavern', fingerprint: hash, characterName: (text(header.character_name) === 'unused' ? '' : text(header.character_name)) || characterName,
         userName: text(header.user_name) === 'unused' ? '' : text(header.user_name), messages, variables, variableReplies,
-        candidates: messages.reduce((total, node) => total + node.swipes.length - 1, 0), hasOtherMetadata: Object.keys(metadata).some(key => !['variables', 'quickReply', 'integrity'].includes(key)),
+        candidates: messages.reduce((total, node) => total + node.swipes.length - 1, 0),
+        chatMetadata: Object.keys(chatMetadata).length ? chatMetadata : undefined,
         quickReply: Array.isArray(metadata.quickReply?.setList) ? { setList: metadata.quickReply.setList } : undefined };
+}
+
+/** Abort the import instead of silently dropping memory data when a key fails to survive parsing. */
+function validateImportExtras(sourceRows: { extra: Bag; swipeExtras: Bag[] }[], messages: ChatMessageNode[], sourceMetadata: Bag, chatMetadata: Bag): void {
+    const keys = (value: unknown, swipe = false) => new Set(Object.keys(object(value))
+        .filter(key => !unsafeKeys.has(key) && !internalKeys.has(key) && (!swipe || key !== 'variables')));
+    for (const [index, row] of sourceRows.entries()) {
+        const node = messages[index];
+        if (!node) throw new Error('导入解析丢失了部分楼层，请更新 TipsyIsle 后重试。');
+        for (const key of keys(row.extra)) if (!keys(node.extra).has(key)) {
+            throw new Error(`第 ${index + 1} 楼的消息附加数据「${key}」在导入时丢失，已中止导入以保护数据。`);
+        }
+        node.swipes.forEach((_, swipe) => {
+            const swipeKeys = keys(typeof node.swipes[swipe] === 'object' ? node.swipes[swipe] : {});
+            for (const key of keys(row.swipeExtras[swipe], true)) if (!swipeKeys.has(key)) {
+                throw new Error(`第 ${index + 1} 楼回复版本 ${swipe + 1} 的附加数据「${key}」在导入时丢失，已中止导入以保护数据。`);
+            }
+        });
+    }
+    if (!_.isEqual(object(sourceMetadata.baibai_book), object(chatMetadata.baibai_book))) {
+        throw new Error('柏宝书的摘要森林在导入时丢失，已中止导入以保护数据。');
+    }
 }
 
 function readTipsy(bytes: Uint8Array, hash: string): TipsyStory {

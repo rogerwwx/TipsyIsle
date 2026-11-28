@@ -159,12 +159,14 @@ function tavernArchive(data: Extract<StoryImport, { kind: 'tavern' }>, card: Nor
     const projection = latestMvu && getEffectiveMvuSettings(personaState).settings['mvu.update_chat'] === true
         ? Object.fromEntries(mvuProjectionKeys.flatMap(key => key in latestMvu ? [[key, latestMvu[key]]] : [])) : {};
     const variables = { ...projection, ...data.variables };
-    const continuation = captureChatContinuation({ ...personaState, messages: [] });
+    // The imported chat carries its own chat-level metadata (baibai_book forest, …);
+    // never inherit chatMetadata from the currently open chat.
+    const continuation = captureChatContinuation({ ...personaState, messages: [], chatMetadata: undefined });
     const messages = [...data.messages.slice(0, -1), { ...leaf, extra: { ...leaf.extra, chatVariables: variables, swipeChatVariables: { [leaf.activeSwipeIndex]: variables } } }];
     const extensions = data.quickReply ? { quickReplyV2: { chatConfigs: { [id]: data.quickReply } } } : {};
     return { id, characterId: card.id, messages, activeLeafId: leaf.id, timedStates: {}, syncLabel: '从酒馆导入',
         importedFrom: data.fingerprint, continuation: { ...continuation, portable: true,
-            extensions, extensionKeys: [],
+            extensions, extensionKeys: [], chatMetadata: data.chatMetadata,
             userName: continuation.persona?.name ?? (data.userName || continuation.userName), variables: { ...continuation.variables, global: {}, chat: { [id]: variables }, message: messageVariables } } };
 }
 

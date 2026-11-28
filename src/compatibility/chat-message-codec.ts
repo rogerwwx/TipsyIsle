@@ -5,7 +5,7 @@ import { routeExtra } from './baibai-route';
 
 // Author extras have their own per-swipe table. Internal branch state must survive
 // setChatMessages({ extra: ... }) and must not leak through getChatMessages().extra.
-const internalKeys = new Set(['swipeVariables', 'chatVariables', 'timedStates', 'swipeHostMetadata', 'tipsy_host_illustrations', 'swipeChatVariables', 'swipeTimedStates',
+export const internalKeys = new Set(['swipeVariables', 'chatVariables', 'timedStates', 'swipeHostMetadata', 'tipsy_host_illustrations', 'swipeChatVariables', 'swipeTimedStates',
     'templateState', 'swipeTemplateStates', 'helperSwipeInfo', 'helperTopLevel', 'tipsy_template_render', 'tipsy_template_source', 'tipsy_generation_incomplete',
     'tipsy_mvu_initialized', 'tipsy_mvu_initialization_pending', 'tipsy_template_variables_initialized', 'tipsy_generation_terminal', 'tipsy_metrics']);
 export function messageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
