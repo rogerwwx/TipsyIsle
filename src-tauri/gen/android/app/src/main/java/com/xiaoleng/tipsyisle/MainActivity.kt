@@ -1,8 +1,16 @@
 package com.xiaoleng.tipsyisle
 
 import android.os.Bundle
+import android.util.AtomicFile
+import android.util.Log
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
 import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.TextView
+import java.io.File
+import org.json.JSONObject
 import androidx.activity.enableEdgeToEdge
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -64,8 +72,11 @@ class MainActivity : TauriActivity() {
         appWebView = webView
         // Wry installs its ChromeClient immediately after onWebViewCreate returns.
         webView.post {
-            if (appWebView === webView) webView.webChromeClient?.let { client ->
-                FullscreenChromeClient(this, client).also { fullscreenClient = it; webView.webChromeClient = it }
+            if (appWebView === webView) {
+                webView.webViewClient.let { client -> webView.webViewClient = RecoveringWebViewClient(client, ::recoverRenderer) }
+                webView.webChromeClient?.let { client ->
+                    FullscreenChromeClient(this, client).also { fullscreenClient = it; webView.webChromeClient = it }
+                }
             }
         }
         // Let WebView handle native text selection and the copy/paste action toolbar.
@@ -87,5 +98,41 @@ class MainActivity : TauriActivity() {
         }
         ViewCompat.requestApplyInsets(webView)
         if (foreground && needsForegroundFrame && hasWindowFocus()) scheduleForegroundFrame()
+    }
+
+    private fun recoverRenderer(webView: WebView, detail: RenderProcessGoneDetail) {
+        // 页面已失效，记录不依赖 JavaScript，也不读取聊天或接口内容。
+        val record = JSONObject().put("at", System.currentTimeMillis()).put("didCrash", detail.didCrash())
+            .put("priority", detail.rendererPriorityAtExit())
+        val file = AtomicFile(File(dataDir, "tipsy-renderer-exit.json"))
+        try {
+            val output = file.startWrite()
+            try { output.write(record.toString().toByteArray(Charsets.UTF_8)); file.finishWrite(output) }
+            catch (error: Exception) { file.failWrite(output); throw error }
+        } catch (error: Exception) { Log.e("TipsyRenderer", "无法保存渲染进程退出记录", error) }
+        Log.e("TipsyRenderer", "WebView 渲染进程已退出：$record")
+        webView.removeCallbacks(restoreForegroundFrame)
+        if (appWebView === webView) {
+            fullscreenClient?.onHideCustomView()
+            fullscreenClient = null
+            appWebView = null
+        }
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.destroy()
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER
+            val padding = (24 * resources.displayMetrics.density).toInt()
+            setPadding(padding, padding, padding, padding)
+        }
+        content.addView(TextView(this).apply {
+            text = "页面进程意外停止\n\n可能与内存耗尽或 WebView 异常有关。请关闭后重新打开应用；退出记录已尝试保存在设备上，可在下次启动的诊断日志中查看。本次回复可能尚未保存。"
+            textSize = 17f
+        })
+        content.addView(Button(this).apply {
+            text = "关闭应用"
+            setOnClickListener { finishAndRemoveTask() }
+        })
+        setContentView(content)
     }
 }

@@ -66,6 +66,7 @@ import { adaptAvsProxyPanel, bindAvsProxyPanel } from './avs-proxy-panel';
 import { authorBrowserRuntime } from './author-browser-runtime';
 import { authorDocument } from './author-document';
 import { initializeAuthorResourceCache } from './author-resource-cache';
+import { PendingCompatibilitySnapshot } from './pending-snapshot';
 import { observeFrameHeight, setFrameHeight } from './frame-sizing';
 import { installHostFetch, tavernCompletionResponse } from './host-fetch';
 import { isBlockingExtensionOverlay } from './extension-overlay';
@@ -614,7 +615,7 @@ window.addEventListener('scroll', scheduleReadingPosition, { passive: true });
 window.addEventListener('pointerdown', stopRestoringBookmark, { passive: true });
 window.addEventListener('resize', scheduleReadingPosition);
 const diagnostics: RuntimeDiagnostic[] = [];
-const deferredDeltas: CompatSnapshotDelta[] = [];
+const deferredDeltas = new PendingCompatibilitySnapshot();
 const residentTemplates = new ResidentTemplateHost({
     prepare: context => emit('prompt_template_prepare', context),
     echo: text => notify(text),
@@ -2284,7 +2285,7 @@ async function settle(text: string, before: Record<string, any>, emitEnded: bool
         snapshot.extensionVariables = previousExtensionVariables;
         if (latest) latest.swipe_id = originalSwipe;
         transaction = undefined; transactionTarget = undefined; transactionWrites = undefined;
-        for (const delta of deferredDeltas.splice(0)) applyDelta(delta);
+        const deferred = deferredDeltas.take(); if (deferred) applyDelta(deferred);
     }
 }
 async function settleSentMessage(floor: number): Promise<void> {
@@ -3263,7 +3264,7 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
     await Promise.allSettled([...writes]);
     await resetTemplates;
     if (token !== bindingToken) { releaseSessionData(); return; }
-    pendingVariableWrites.clear(); externalWorldInfo.clear(); deferredDeltas.length = 0; writeFailure = undefined;
+    pendingVariableWrites.clear(); externalWorldInfo.clear(); deferredDeltas.clear(); writeFailure = undefined;
     helperWorldbookCache.clear();
     worldInfoCache.clear();
     extensionOverlayVisible = false;
@@ -3548,7 +3549,7 @@ window.addEventListener('message', event => {
             openingCommitted = false;
             writeFailure = undefined;
             externalWorldInfo.clear();
-            deferredDeltas.length = 0;
+            deferredDeltas.clear();
             prepareReadingBookmark(undefined);
             synchronizeTemplateScopes();
         }
@@ -3712,7 +3713,7 @@ window.addEventListener('message', event => {
             diagnostic(data.command, error);
             outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, error: error instanceof Error ? error.message : String(error) }, '*');
         } finally {
-            for (const delta of deferredDeltas.splice(0)) applyDelta(delta);
+            const deferred = deferredDeltas.take(); if (deferred) applyDelta(deferred);
         }
     });
 });

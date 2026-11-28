@@ -7,8 +7,20 @@ mod lan_discovery;
 mod updates;
 use tauri::{Manager, State};
 #[tauri::command]
-fn tipsy_runtime_info(host: State<'_, compatibility::CompatibilityHost>) -> serde_json::Value {
-    serde_json::json!({ "compatibilityOrigin": host.origin, "appUpdates": cfg!(any(target_os = "android", all(target_os = "windows", target_arch = "x86_64"))) })
+fn tipsy_runtime_info(app: tauri::AppHandle, host: State<'_, compatibility::CompatibilityHost>) -> serde_json::Value {
+    let mut info = serde_json::json!({ "compatibilityOrigin": host.origin, "appUpdates": cfg!(any(target_os = "android", all(target_os = "windows", target_arch = "x86_64"))) });
+    #[cfg(target_os = "android")]
+    if let Ok(directory) = app.path().data_dir() {
+        let path = directory.join("tipsy-renderer-exit.json");
+        if std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 4096) {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) { info["rendererExit"] = record; }
+            }
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = app;
+    info
 }
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
