@@ -111,7 +111,7 @@ function readTavern(source: string, hash: string): TavernStory {
                 const info = object(row.swipe_info?.[i]);
                 const swipeExtra = importExtra(info.extra);
                 delete swipeExtra.variables;
-                const base = i === selected ? { ...swipeExtra, ...sharedExtra } : { ...sharedExtra, ...swipeExtra };
+                const base = structuredClone(i === selected ? { ...swipeExtra, ...sharedExtra } : { ...sharedExtra, ...swipeExtra });
                 return { ...pick(info, ['send_date']), ...base, ...pick(info, ['reasoning']) };
             }), hidden: row.is_system === true || row.is_hidden === true });
     }
@@ -152,8 +152,8 @@ function validateImportExtras(sourceRows: { extra: Bag; swipeExtras: Bag[] }[], 
         for (const key of keys(row.extra)) if (!keys(node.extra).has(key)) {
             throw new Error(`第 ${index + 1} 楼的消息附加数据「${key}」在导入时丢失，已中止导入以保护数据。`);
         }
-        node.swipes.forEach((_, swipe) => {
-            const swipeKeys = keys(typeof node.swipes[swipe] === 'object' ? node.swipes[swipe] : {});
+        node.swipes.forEach((reply, swipe) => {
+            const swipeKeys = keys(typeof reply === 'object' ? reply.extra : {});
             for (const key of keys(row.swipeExtras[swipe], true)) if (!swipeKeys.has(key)) {
                 throw new Error(`第 ${index + 1} 楼回复版本 ${swipe + 1} 的附加数据「${key}」在导入时丢失，已中止导入以保护数据。`);
             }
