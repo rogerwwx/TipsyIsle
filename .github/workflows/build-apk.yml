@@ -108,7 +108,9 @@ jobs:
           if [ ! -d "$NDK_HOME" ]; then
             sdkmanager --install "ndk;28.2.13676358"
           fi
-          sdkmanager --install "platforms;android-37" # no-op when present
+          # API 37 platforms carry a minor version; the bare `platforms;android-37`
+          # package does not exist (compileSdk 37 is satisfied by any 37.x).
+          sdkmanager --install "platforms;android-37.0" # no-op when present
           echo "NDK_HOME=$NDK_HOME" >> "$GITHUB_ENV"
 
       - name: Set up Rust (aarch64-linux-android)
