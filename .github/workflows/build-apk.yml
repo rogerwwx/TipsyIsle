@@ -88,8 +88,10 @@ jobs:
           java-version: '21'
           cache: gradle
 
+      # v4: Google stopped serving the legacy `tools` package, which setup-android v3
+      # still installed by default (android-actions/setup-android#537).
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
 
       # Standard NDK path on GitHub ubuntu runners. The cache avoids
       # re-downloading the ~600 MB NDK on every run.
