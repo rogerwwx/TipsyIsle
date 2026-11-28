@@ -52,7 +52,7 @@ const server = http.createServer(async (req, res) => {
         } catch { res.writeHead(404); res.end(); }
         return;
     }
-    if (pathname !== '/compat.html' && !pathname.startsWith('/assets/')) { res.writeHead(404); res.end(); return; }
+    if (pathname !== '/compat.html' && pathname !== '/author-resource-cache.js' && !pathname.startsWith('/assets/')) { res.writeHead(404); res.end(); return; }
     const file = path.resolve(dist, `.${pathname}`);
     if (!file.startsWith(dist + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) { res.writeHead(404); res.end(); return; }
     res.setHeader('Content-Type', types[path.extname(file)] ?? 'application/octet-stream');

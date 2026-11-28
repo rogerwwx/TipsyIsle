@@ -65,6 +65,7 @@ import { adaptAuthorHtml, adaptAuthorWindow, explainAuthorScriptFailure, needsAu
 import { adaptAvsProxyPanel, bindAvsProxyPanel } from './avs-proxy-panel';
 import { authorBrowserRuntime } from './author-browser-runtime';
 import { authorDocument } from './author-document';
+import { initializeAuthorResourceCache } from './author-resource-cache';
 import { observeFrameHeight, setFrameHeight } from './frame-sizing';
 import { installHostFetch, tavernCompletionResponse } from './host-fetch';
 import { isBlockingExtensionOverlay } from './extension-overlay';
@@ -3472,6 +3473,7 @@ window.addEventListener('message', event => {
         loading = true; token = data.token;
         const startupToken = token;
         startupTask = (async () => {
+            await initializeAuthorResourceCache();
             startupStage('读取角色状态');
             prepareReadingBookmark(data.readingBookmark);
             applySnapshot(data.snapshot); initialScripts = data.scripts;

@@ -57,7 +57,7 @@ pub fn start<R: Runtime>(app: AppHandle<R>) -> Result<CompatibilityHost, Box<dyn
                     }
                     continue;
                 }
-                let allowed = path == "/compat.html" || path == "/script.js"
+                let allowed = path == "/compat.html" || path == "/script.js" || path == "/author-resource-cache.js"
                     || path.starts_with("/assets/") || path.starts_with("/scripts/");
                 if !allowed || path.split('/').any(|part| part == "..") {
                     let _ = request.respond(Response::empty(404)); continue;
