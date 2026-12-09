@@ -311,7 +311,7 @@ test('MVU replays only the correction after a failed mixed update and ignores ma
 });
 
 test('extra-model text and tool results use the same MVU patch repair and reject truncation', async () => {
-    const { normalizeExtraAnalysisResult } = await loadModule('src/compatibility/mvu-extra-analysis.ts');
+    const { normalizeExtraAnalysisResult, MvuAnalysisResultError } = await loadModule('src/compatibility/mvu-extra-analysis.ts');
     const first = { op: 'replace', path: '/a', value: 2 }, second = { op: 'replace', path: '/b', value: 3 };
     const list = `${JSON.stringify(first)},\n${JSON.stringify(second)}`;
     const toolResult = args => ({ content: '', tool_calls: [{ function: { name: 'update_variables', arguments: args } }] });
@@ -326,6 +326,8 @@ test('extra-model text and tool results use the same MVU patch repair and reject
         assert.throws(() => normalizeExtraAnalysisResult(response), isMvuPatchFormatError);
     }
     assert.equal(isMvuPatchFormatError(Object.assign(new Error('from the author frame'), { name: 'MvuPatchFormatError' })), true);
+    assert.equal(isMvuPatchFormatError(new MvuAnalysisResultError(Object.assign(new Error('bad patch'), { name: 'MvuPatchFormatError' }))), true);
+    assert.equal(isMvuPatchFormatError(new MvuAnalysisResultError(new Error('network'))), false);
 });
 
 test('LAN permission checks are silent by default and duplicate requests share one Android prompt', async t => {

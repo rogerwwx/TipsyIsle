@@ -5,7 +5,7 @@ import { generateForHelper, stopHelperGeneration } from './helper-generation';
 import { commandCompatibilityRuntime, publishCompatibilityGenerationProgress } from './runtime-client';
 import { findUpdateMarkupBlocks } from '../pipeline/mvu-markup';
 import { readMvuCommands } from '../pipeline/mvu-commands';
-import { MvuPatchFormatError, readMvuPatchPayload } from '../pipeline/mvu-patch';
+import { isMvuPatchFormatError, MvuPatchFormatError, readMvuPatchPayload } from '../pipeline/mvu-patch';
 import type { HelperGenerationConfig } from './contracts';
 import type { CompletionResult } from '../core/platform-bridge';
 import { resolveMvuConnection } from './mvu-connection';
@@ -15,9 +15,11 @@ import { showNotification } from '../store/notification-store';
 const matches = (regex: RegExp | undefined, text: string) => { if (!regex) return true; regex.lastIndex = 0; return regex.test(text); };
 let activeAnalyses = 0;
 let preparationQueue: Promise<void> = Promise.resolve();
-class MvuAnalysisResultError extends Error {
+export class MvuAnalysisResultError extends Error {
     constructor(error: unknown) {
-        super(`已收到变量解析回复，但处理失败；已停止自动重试，避免继续消耗额度：${error instanceof Error ? error.message : String(error)}`);
+        super(`已收到变量解析回复，但处理失败；已停止自动重试，避免继续消耗额度：${error instanceof Error ? error.message : String(error)}`,
+            error instanceof Error ? { cause: error } : undefined);
+        this.name = error instanceof Error && isMvuPatchFormatError(error) ? error.name : 'MvuAnalysisResultError';
     }
 }
 const responseSchema = { type: 'object', properties: { analysis: { type: 'string' }, json_patch: { type: 'array', items: { type: 'object',
