@@ -20,7 +20,7 @@ import { TemplateRegexRegistry, type TemplateRegexSelection } from './template-r
 import { compileAuthorTemplate } from './template-compiler';
 import { TemplateSandbox } from './template-sandbox';
 import { executeSlashPipeline } from '../sandbox/slash-core';
-import { loadTemplateFaker } from './template-faker';
+import { loadTemplateFaker, peekTemplateFaker, templateUsesFaker } from './template-faker';
 import { findExecutableQuickReply } from '../sandbox/quick-reply';
 import type { SlashExecutionHost, SlashExecutionOptions } from '../sandbox/slash-core';
 import { normalizeLorebook } from './normalizer';
@@ -1208,8 +1208,9 @@ export class TemplateRuntime {
             const getchar = (name?: string | RegExp | number, template?: string, data?: Record<string, unknown>) => this.getchar(name, template, data, nested());
             const getprp = (name: string | RegExp, data?: Record<string, unknown>) => this.getprp(name, data, nested());
             const getqr = (name: string | RegExp, label: string | RegExp, data?: Record<string, unknown>) => this.getqr(name, label, data, nested());
+            const faker = templateUsesFaker(source) ? await loadTemplateFaker() : peekTemplateFaker();
             let locals: Record<string, any> = { ...this.hooks.globals, ...this.hooks.contextGlobals?.(this), ...invocation.environment, ...invocation.data, _, z,
-                faker: await loadTemplateFaker(), variables: this.variables, getvar: this.getvar, setvar: this.setvar,
+                ...(faker ? { faker } : {}), variables: this.variables, getvar: this.getvar, setvar: this.setvar,
                 userName: this.input.userName, assistantName: this.input.character.name, charName: this.input.character.name,
                 chatId: this.input.chatId, model: this.input.modelName ?? '', characterId: (this.input.characterCatalog ?? [this.input.character]).findIndex(card => card.id === this.input.character.id),
                 charAvatar: this.input.characterAvatar ?? this.input.character.avatar ?? '', userAvatar: this.input.persona?.image ?? '', groups: [], groupId: null,

@@ -13,6 +13,14 @@ import {
 } from '../src/compatibility/render-settings.ts';
 import { createAvatarUrlCache, decodeImageDataUrl } from '../src/compatibility/avatar-cache.ts';
 import { slimCharactersForCompat, slimPersonasForCompat } from '../src/compatibility/session-resources.ts';
+import {
+    MIN_INTERN_STRING_CHARS,
+    clearLargeStringPool,
+    internLargeString,
+    internLargeStringsInPlace,
+    largeStringPoolStats,
+} from '../src/core/string-intern.ts';
+import { templateUsesFaker } from '../src/pipeline/template-faker.ts';
 
 test('render-settings defaults to latest 5 floors plus opening floor 0 and supports explicit depth overrides', () => {
     assert.equal(DEFAULT_HELPER_RENDER_DEPTH, 5);
@@ -178,4 +186,57 @@ test('compat memory and render-depth invariants hold across host, runtime-client
     // 4. EJS template batch & pending check respect renderDepth when depth_limit < 0.
     assert.match(promptSrc, /!preloadsMessageHtml\(node\.floor, activeMessages\.length, renderDepth\)/);
     assert.match(messageDisplaySrc, /!preloadsMessageHtml\(node\.floor, activeMessages\.length, renderDepth\)/);
+
+    // 5. frame-entry keeps buildMessageHeader & contextmenu at top level so closures never retain previous/node.formatted,
+    // and interns large postMessage strings on init/delta/handoff.
+    assert.match(frameEntry, /\nfunction buildMessageHeader\(/);
+    assert.match(frameEntry, /\nfunction attachMessageContextMenu\(/);
+    assert.doesNotMatch(frameEntry, /const buildHeader =/);
+    assert.match(frameEntry, /internLargeStringsInPlace\(data\.resources\)/);
+    assert.match(frameEntry, /internLargeStringsInPlace\(data\.delta\)/);
+
+    // 6. snapshot-codec interns decoded large strings and returns mapped primitive values from mapSnapshot.
+    const snapshotCodec = await fs.readFile(new URL('../src/core/snapshot-codec.ts', import.meta.url), 'utf8');
+    assert.match(snapshotCodec, /if \(mapped !== value \|\| !value \|\| typeof value !== 'object'\) return mapped;/);
+    assert.match(snapshotCodec, /if \(typeof item === 'string'\) return internLargeString\(item\);/);
+    assert.match(snapshotCodec, /if \(value\?\.\$format !== format\) return internLargeStringsInPlace\(value\);/);
+});
+
+test('string-intern deduplicates >=4KB strings, skips transient formatted fields, and clears cleanly', () => {
+    clearLargeStringPool();
+    try {
+        const shortStr = 'x'.repeat(100);
+        assert.equal(internLargeString(shortStr), shortStr);
+        assert.equal(largeStringPoolStats().entries, 0);
+
+        const base = 'A'.repeat(MIN_INTERN_STRING_CHARS + 512);
+        const clone = `${'A'.repeat(MIN_INTERN_STRING_CHARS)}${'A'.repeat(512)}`;
+        const first = internLargeString(base);
+        const second = internLargeString(clone);
+        assert.equal(first, second);
+        assert.equal(largeStringPoolStats().entries, 1);
+
+        const formattedPayload = 'F'.repeat(MIN_INTERN_STRING_CHARS + 64);
+        const graph = {
+            character: { replaceString: `${'A'.repeat(MIN_INTERN_STRING_CHARS)}${'A'.repeat(512)}` },
+            messages: [{ formatted: formattedPayload, content: `${'B'.repeat(MIN_INTERN_STRING_CHARS + 10)}` }],
+        };
+        internLargeStringsInPlace(graph);
+        assert.equal(graph.character.replaceString, first);
+        // 'formatted' was skipped, so only 'A...' and 'B...' are pooled (2 entries total).
+        assert.equal(largeStringPoolStats().entries, 2);
+    } finally {
+        clearLargeStringPool();
+        assert.equal(largeStringPoolStats().entries, 0);
+    }
+});
+
+test('templateUsesFaker gates @faker-js/faker loading to templates referencing faker', async () => {
+    assert.equal(templateUsesFaker('普通文本 <% const x = 1 + 2; %><%= x %>'), false);
+    assert.equal(templateUsesFaker('<%= refaker(1) %> <%= fakerize() %>'), false);
+    assert.equal(templateUsesFaker('<%= faker.person.fullName() %>'), true);
+    assert.equal(templateUsesFaker('<% const name = faker.fakerZH_CN.person.fullName(); %>'), true);
+
+    const runtimeSrc = await fs.readFile(new URL('../src/pipeline/template-runtime.ts', import.meta.url), 'utf8');
+    assert.match(runtimeSrc, /templateUsesFaker\(source\)\s*\?\s*await loadTemplateFaker\(\)\s*:\s*peekTemplateFaker\(\)/);
 });

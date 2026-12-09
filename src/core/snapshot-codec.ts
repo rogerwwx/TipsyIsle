@@ -1,3 +1,5 @@
+import { internLargeString, internLargeStringsInPlace } from './string-intern';
+
 const format = 'tipsy-snapshot-v2';
 const known = new Set<string>();
 const hashes = new Map<string, Promise<string>>();
@@ -26,10 +28,9 @@ async function hash(text: string): Promise<string> {
 }
 export function mapSnapshot(value: any, map: (value: any) => any): any {
     const mapped = map(value);
-    if (mapped !== value) return mapped;
+    if (mapped !== value || !value || typeof value !== 'object') return mapped;
     if (Array.isArray(value)) return value.map(item => mapSnapshot(item, map));
-    if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapSnapshot(item, map)]));
-    return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapSnapshot(item, map)]));
 }
 function visitSnapshot(value: any, visit: (value: any) => void): void {
     visit(value);
@@ -125,6 +126,7 @@ export function unpackSyncImages(value: any) {
     if (!['tipsy-sync-images-v1', 'tipsy-sync-images-v2'].includes(value?.$format)) return value;
     const expanded = new Map<string, any>();
     const expand = (item: any): any => {
+        if (typeof item === 'string') return internLargeString(item);
         const key = item && typeof item === 'object' && Object.keys(item).length === 1 ? item.$tipsyImage ?? item.$tipsyRecord : undefined;
         if (!key) return item;
         if (!Object.hasOwn(value.images, key)) throw new Error('同步剧情数据不完整');
@@ -223,7 +225,7 @@ export async function encodeSnapshots(snapshots: Record<string, any>, references
     } };
 }
 export async function decodeSnapshot(value: any, read: (key: string) => Promise<any>, readMany?: (keys: string[]) => Promise<Record<string, any>>, collection?: string): Promise<any> {
-    if (value?.$format !== format) return value;
+    if (value?.$format !== format) return internLargeStringsInPlace(value);
     const loaded = new Map<string, any>();
     const reference = (item: any): string | undefined => {
         if (!item || typeof item !== 'object') return;
@@ -254,6 +256,7 @@ export async function decodeSnapshot(value: any, read: (key: string) => Promise<
     }
     const expanded = new Map<string, any>();
     const expand = (item: any): any => {
+        if (typeof item === 'string') return internLargeString(item);
         const key = reference(item);
         if (key) {
             if (!expanded.has(key)) {

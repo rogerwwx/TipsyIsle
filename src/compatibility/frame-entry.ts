@@ -71,6 +71,7 @@ import { authorBrowserRuntime } from './author-browser-runtime';
 import { authorDocument } from './author-document';
 import { initializeAuthorResourceCache } from './author-resource-cache';
 import { PendingCompatibilitySnapshot } from './pending-snapshot';
+import { internLargeStringsInPlace } from '../core/string-intern';
 import { observeFrameHeight, setFrameHeight } from './frame-sizing';
 import { installHostFetch, tavernCompletionResponse } from './host-fetch';
 import { isBlockingExtensionOverlay } from './extension-overlay';
@@ -2892,10 +2893,12 @@ function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][numbe
     films.sync();
     scheduleReadingPosition();
 }
+const getStreamLoadingSprite = () => readingPresentation?.streamLoadingSprite ?? '';
+const scheduleFilms = () => films.schedule();
 function mountAuthorBlock(type: 'html' | 'mixed', content: string, node: CompatSnapshot['messages'][number]): HTMLElement {
     const frame = createChild(type === 'mixed' ? renderMixedMessage(content) : content, node.floor, undefined, node.componentTargets);
     frame.dataset.blockType = type;
-    const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => films.schedule());
+    const loader = mountAuthorLoading(frame, node.componentTargets, getStreamLoadingSprite, scheduleFilms);
     authorLoaders.set(frame, loader.dispose);
     loader.wrapper.dataset.blockType = type;
     return loader.wrapper;
@@ -3000,6 +3003,110 @@ function publishFrameSize(id: string, height: number) {
         scheduleReadingPosition();
     });
 }
+interface MessageHeaderMeta {
+    id: string;
+    floor: number;
+    role: string;
+    speakerName: string;
+    avatar: string | undefined;
+    isHidden: boolean;
+    incomplete: boolean;
+    canRetry: boolean;
+    openingSelector: boolean;
+    activeSwipeIndex: number;
+    swipeCount: number;
+    routeCount: number;
+    isTerminal: boolean;
+}
+/** 顶层构建消息头，避免闭包捕获 renderMessages 的 previous/node（含巨型 formatted 字符串）。 */
+function buildMessageHeader(targetEl: HTMLElement, meta: MessageHeaderMeta): HTMLElement {
+    const currentNode = () => snapshotMessageById.get(meta.id);
+    const header = document.createElement('header');
+    const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
+    const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = meta.speakerName.slice(0, 1);
+    if (meta.avatar && meta.avatar !== 'default.png') {
+        const image = document.createElement('img');
+        image.loading = 'lazy';
+        image.decoding = 'async';
+        image.alt = '';
+        const resolved = avatarUrls.resolve(meta.avatar, nextUrl => { if (image.isConnected) image.src = nextUrl; });
+        if (resolved) image.src = resolved;
+        image.onerror = () => image.remove();
+        portrait.append(image);
+    }
+    const name = document.createElement('strong'); name.textContent = meta.speakerName;
+    const floorLabel = document.createElement('small'); floorLabel.textContent = `#${meta.floor}`;
+    speaker.append(portrait, name, floorLabel); header.append(speaker);
+    const toolbar = document.createElement('div'); toolbar.className = 'compat-message-toolbar';
+    const swipes = document.createElement('div'); swipes.className = 'compat-message-swipes';
+    const menu = document.createElement('details'); menu.className = 'compat-message-menu';
+    const toggle = document.createElement('summary'); toggle.setAttribute('aria-label', `${meta.speakerName} 第 ${meta.floor} 层消息操作`); toggle.title = '消息操作';
+    toggle.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
+    const actions = document.createElement('div'); actions.className = 'compat-message-actions'; actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', '消息操作');
+    const actionUpdates: Array<() => void> = [];
+    messageActionUpdates.set(targetEl, () => actionUpdates.forEach(update => update()));
+    const button = (title: string, action: () => any, disabled: boolean | (() => boolean) = false) => {
+        const b = document.createElement('button'); b.type = 'button';
+        const update = () => { b.disabled = typeof disabled === 'function' ? disabled() : disabled; };
+        update(); actionUpdates.push(update);
+        if (title === '‹' || title === '›') {
+            b.setAttribute('aria-label', title === '‹' ? '上一个开场' : '下一个开场');
+            const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+            svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width', '13'); svg.setAttribute('height', '13'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7'); svg.setAttribute('aria-hidden', 'true');
+            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path'); path.setAttribute('d', title === '‹' ? 'm15 5-7 7 7 7' : 'm9 5 7 7-7 7'); svg.append(path); b.append(svg);
+        } else b.textContent = title;
+        b.onclick = () => { menu.open = false; Promise.resolve().then(action).catch(error => diagnostic('消息操作', error)); };
+        (title === '‹' || title === '›' ? swipes : actions).append(b);
+        return b;
+    };
+    if (meta.floor > 0) {
+        const branch = document.createElement('button'); branch.type = 'button';
+        branch.className = 'compat-route-button'; branch.textContent = `路线 · ${meta.routeCount}`;
+        branch.setAttribute('aria-label', `查看第 ${meta.floor} 楼的故事路线`);
+        branch.onclick = () => void request('story.routes', { id: meta.id });
+        speaker.append(branch);
+    }
+    if (meta.openingSelector) {
+        swipes.setAttribute('role', 'group'); swipes.setAttribute('aria-label', '切换开场');
+        button('‹', () => request('chat.swipe', { floor: meta.floor, direction: 'prev' }), () => snapshot.generating || meta.activeSwipeIndex === 0);
+        const count = document.createElement('small'); count.textContent = `开场 ${meta.activeSwipeIndex + 1} / ${meta.swipeCount}`; swipes.append(count);
+        button('›', () => request('chat.swipe', { floor: meta.floor, direction: 'next' }), () => snapshot.generating || meta.activeSwipeIndex === meta.swipeCount - 1);
+        toolbar.append(swipes);
+    }
+    button('复制', () => request('ui.copy', { text: chat[meta.floor]?.mes ?? currentNode()?.content ?? '' }));
+    button('修改', () => request('chat.edit', { id: meta.id }), () => snapshot.generating || !!currentNode()?.extra?.tipsy_generation_incomplete);
+    if (meta.canRetry) button('从这里重新选择', () => request('story.retry', { id: meta.id }), () => snapshot.generating);
+    if (meta.role === 'assistant' && !meta.incomplete) {
+        const illustration = button('本楼配图', () => request('extension.illustration.open', { id: meta.id }));
+        const update = () => { illustration.hidden = typeof globals.STBaiBaiImage?.generate !== 'function'; };
+        actionUpdates.push(update); update();
+    }
+    if (meta.isHidden) { const notice = document.createElement('small'); notice.textContent = '已从模型上下文隐藏'; actions.append(notice); }
+    const plugins = button('本楼插件', () => {
+        const current = currentNode();
+        if (current) return request('nativePlugins.message', { id: current.id, swipe: swipeId(current), updatedAt: current.updatedAt });
+    }, () => snapshot.generating);
+    const updatePlugins = () => {
+        plugins.hidden = meta.incomplete || meta.isTerminal || !snapshot.nativeMessageMenu?.some(item => (!item.role || item.role === meta.role)
+            && (!item.latestOnly || meta.id === snapshot.messages.at(-1)?.id));
+    };
+    plugins.addEventListener('click', event => { if (!event.isTrusted) event.stopImmediatePropagation(); }, { capture: true });
+    actionUpdates.push(updatePlugins); updatePlugins();
+    button('删除', () => request('chat.delete', { floor: meta.floor }));
+    menu.append(toggle, actions); toolbar.append(menu); header.append(toolbar);
+    menu.addEventListener('keydown', event => { if (event.key === 'Escape') { menu.open = false; toggle.focus(); } });
+    return header;
+}
+function attachMessageContextMenu(element: HTMLElement): void {
+    element.addEventListener('contextmenu', event => {
+        if (matchMedia('(any-pointer: coarse)').matches || window.getSelection()?.toString()
+            || (event.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
+        event.preventDefault();
+        const menu = element.querySelector<HTMLDetailsElement>(':scope > header .compat-message-menu');
+        const toggle = menu?.querySelector<HTMLElement>(':scope > summary');
+        if (menu) { menu.open = true; toggle?.focus(); }
+    });
+}
 function renderMessages(previous?: CompatSnapshot) {
     if (!showMessages) return;
     const restoreAnchors: Array<() => void> = [];
@@ -3034,7 +3141,8 @@ function renderMessages(previous?: CompatSnapshot) {
         const incomplete = !!node.extra?.tipsy_generation_incomplete || !!node.templatePending;
         const avatar = node.role === 'assistant' ? characterAvatar : node.role === 'user' ? userAvatar : undefined;
         const speakerName = node.role === 'user' ? snapshot.userName : node.role === 'assistant' ? storySpeakerName(node.speakerName, snapshot.character.name) : node.speakerName;
-        const identity = JSON.stringify([speakerName, node.role, node.isHidden, node.floor, node.swipes.length, node.routeCount, node.streamStatus, openingSelector, canRetry]);
+        const isTerminal = !!node.extra?.tipsy_generation_terminal;
+        const identity = JSON.stringify([speakerName, node.role, node.isHidden, node.floor, node.swipes.length, node.routeCount, node.streamStatus, openingSelector, canRetry, isTerminal]);
         const rawSig = textSignature(typeof node.formatted === 'string' ? node.formatted : node.content);
         const old = oldRow;
         if (old && node.streamPreview && streamViews.has(old.element) && old.swipe === node.activeSwipeIndex && old.avatar === avatar) {
@@ -3044,89 +3152,26 @@ function renderMessages(previous?: CompatSnapshot) {
             continue;
         }
         if (old && old.rawSig === rawSig && old.swipe === node.activeSwipeIndex && old.incomplete === incomplete && old.identity === identity && old.avatar === avatar && old.inRenderWindow === inRenderWindow) continue;
-        const buildHeader = (targetEl: HTMLElement) => {
-            const currentNode = () => snapshot.messages[node.floor]?.id === node.id ? snapshot.messages[node.floor] : snapshot.messages.find(message => message.id === node.id);
-            const header = document.createElement('header');
-            const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
-            const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = speakerName.slice(0, 1);
-            if (avatar && avatar !== 'default.png') {
-                const image = document.createElement('img');
-                image.loading = 'lazy';
-                image.decoding = 'async';
-                image.alt = '';
-                const resolved = avatarUrls.resolve(avatar, nextUrl => { if (image.isConnected) image.src = nextUrl; });
-                if (resolved) image.src = resolved;
-                image.onerror = () => image.remove();
-                portrait.append(image);
-            }
-            const name = document.createElement('strong'); name.textContent = speakerName;
-            const floorLabel = document.createElement('small'); floorLabel.textContent = `#${node.floor}`;
-            speaker.append(portrait, name, floorLabel); header.append(speaker);
-            const toolbar = document.createElement('div'); toolbar.className = 'compat-message-toolbar';
-            const swipes = document.createElement('div'); swipes.className = 'compat-message-swipes';
-            const menu = document.createElement('details'); menu.className = 'compat-message-menu';
-            const toggle = document.createElement('summary'); toggle.setAttribute('aria-label', `${speakerName} 第 ${node.floor} 层消息操作`); toggle.title = '消息操作';
-            toggle.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>';
-            const actions = document.createElement('div'); actions.className = 'compat-message-actions'; actions.setAttribute('role', 'group'); actions.setAttribute('aria-label', '消息操作');
-            const actionUpdates: Array<() => void> = [];
-            messageActionUpdates.set(targetEl, () => actionUpdates.forEach(update => update()));
-            const button = (title: string, action: () => any, disabled: boolean | (() => boolean) = false) => {
-                const b = document.createElement('button'); b.type = 'button';
-                const update = () => { b.disabled = typeof disabled === 'function' ? disabled() : disabled; };
-                update(); actionUpdates.push(update);
-                if (title === '‹' || title === '›') {
-                    b.setAttribute('aria-label', title === '‹' ? '上一个开场' : '下一个开场');
-                    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-                    svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('width', '13'); svg.setAttribute('height', '13'); svg.setAttribute('fill', 'none'); svg.setAttribute('stroke', 'currentColor'); svg.setAttribute('stroke-width', '1.7'); svg.setAttribute('aria-hidden', 'true');
-                    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path'); path.setAttribute('d', title === '‹' ? 'm15 5-7 7 7 7' : 'm9 5 7 7-7 7'); svg.append(path); b.append(svg);
-                } else b.textContent = title;
-                b.onclick = () => { menu.open = false; Promise.resolve().then(action).catch(error => diagnostic('消息操作', error)); };
-                (title === '‹' || title === '›' ? swipes : actions).append(b);
-                return b;
-            };
-            if (node.floor > 0) {
-                const branch = document.createElement('button'); branch.type = 'button';
-                branch.className = 'compat-route-button'; branch.textContent = `路线 · ${node.routeCount ?? 1}`;
-                branch.setAttribute('aria-label', `查看第 ${node.floor} 楼的故事路线`);
-                branch.onclick = () => void request('story.routes', { id: node.id });
-                speaker.append(branch);
-            }
-            if (openingSelector) {
-                swipes.setAttribute('role', 'group'); swipes.setAttribute('aria-label', '切换开场');
-                button('‹', () => request('chat.swipe', { floor: node.floor, direction: 'prev' }), () => snapshot.generating || node.activeSwipeIndex === 0);
-                const count = document.createElement('small'); count.textContent = `开场 ${node.activeSwipeIndex + 1} / ${node.swipes.length}`; swipes.append(count);
-                button('›', () => request('chat.swipe', { floor: node.floor, direction: 'next' }), () => snapshot.generating || node.activeSwipeIndex === node.swipes.length - 1);
-                toolbar.append(swipes);
-            }
-            button('复制', () => request('ui.copy', { text: chat[node.floor]?.mes ?? node.content }));
-            button('修改', () => request('chat.edit', { id: node.id }), () => snapshot.generating || !!currentNode()?.extra?.tipsy_generation_incomplete);
-            if (canRetry) button('从这里重新选择', () => request('story.retry', { id: node.id }), () => snapshot.generating);
-            if (node.role === 'assistant' && !incomplete) {
-                const illustration = button('本楼配图', () => request('extension.illustration.open', { id: node.id }));
-                const update = () => { illustration.hidden = typeof globals.STBaiBaiImage?.generate !== 'function'; };
-                actionUpdates.push(update); update();
-            }
-            if (node.isHidden) { const notice = document.createElement('small'); notice.textContent = '已从模型上下文隐藏'; actions.append(notice); }
-            const plugins = button('本楼插件', () => {
-                const current = currentNode();
-                if (current) return request('nativePlugins.message', { id: current.id, swipe: swipeId(current), updatedAt: current.updatedAt });
-            }, () => snapshot.generating);
-            const updatePlugins = () => {
-                plugins.hidden = incomplete || !!node.extra?.tipsy_generation_terminal || !snapshot.nativeMessageMenu?.some(item => (!item.role || item.role === node.role)
-                    && (!item.latestOnly || node.id === snapshot.messages.at(-1)?.id));
-            };
-            plugins.addEventListener('click', event => { if (!event.isTrusted) event.stopImmediatePropagation(); }, { capture: true });
-            actionUpdates.push(updatePlugins); updatePlugins();
-            button('删除', () => request('chat.delete', { floor: node.floor }));
-            menu.append(toggle, actions); toolbar.append(menu); header.append(toolbar);
-            menu.addEventListener('keydown', event => { if (event.key === 'Escape') { menu.open = false; toggle.focus(); } });
-            return header;
+        const headerMeta: MessageHeaderMeta = {
+            id: node.id,
+            floor: node.floor,
+            role: node.role,
+            speakerName,
+            avatar,
+            isHidden: !!node.isHidden,
+            incomplete,
+            canRetry,
+            openingSelector,
+            activeSwipeIndex: node.activeSwipeIndex,
+            swipeCount: node.swipes.length,
+            routeCount: node.routeCount ?? 1,
+            isTerminal,
         };
         if (old && !node.streamPreview && !streamViews.has(old.element) && old.swipe === node.activeSwipeIndex) {
             if (old.identity !== identity || old.avatar !== avatar || old.incomplete !== incomplete) {
                 old.element.setAttribute('mesid', String(node.floor));
                 old.element.toggleAttribute('data-can-retry', canRetry);
-                old.element.querySelector(':scope > header')?.replaceWith(buildHeader(old.element));
+                old.element.querySelector(':scope > header')?.replaceWith(buildMessageHeader(old.element, headerMeta));
             }
             const windowChanged = old.inRenderWindow !== inRenderWindow;
             old.inRenderWindow = inRenderWindow;
@@ -3163,21 +3208,14 @@ function renderMessages(previous?: CompatSnapshot) {
         element.dataset.readingSwipe = readingSwipeId(node);
         element.setAttribute('mesid', String(node.floor));
         element.toggleAttribute('data-can-retry', canRetry);
-        element.append(buildHeader(element));
-        element.addEventListener('contextmenu', event => {
-            if (matchMedia('(any-pointer: coarse)').matches || window.getSelection()?.toString()
-                || (event.target as HTMLElement).closest('input, textarea, select, a, button, [contenteditable]')) return;
-            event.preventDefault();
-            const menu = element.querySelector<HTMLDetailsElement>(':scope > header .compat-message-menu');
-            const toggle = menu?.querySelector<HTMLElement>(':scope > summary');
-            if (menu) { menu.open = true; toggle?.focus(); }
-        });
+        element.append(buildMessageHeader(element, headerMeta));
+        attachMessageContextMenu(element);
         const body = document.createElement('div'); body.className = node.streamPreview ? 'compat-stream-body' : 'mes_text';
         let hydrated = false;
         let renderedSig: string | undefined;
         if (node.streamPreview) {
             body.classList.add('compat-stream-body');
-            const view = new StreamingView(body, () => readingPresentation?.streamLoadingSprite ?? '');
+            const view = new StreamingView(body, getStreamLoadingSprite);
             streamViews.set(element, view); view.update(node.streamPreview);
             hydrated = true;
         } else if (inRenderWindow) {
@@ -3763,6 +3801,9 @@ window.addEventListener('message', event => {
         return;
     }
     if (data.kind === 'compat:init' && data.token === token) {
+        internLargeStringsInPlace(data.resources);
+        internLargeStringsInPlace(data.snapshot);
+        internLargeStringsInPlace(data.scripts);
         Object.assign(retainedResources, data.resources);
         // postMessage already cloned changed catalogs. Unchanged catalogs stay
         // resident; switching chats must not copy every imported card again.
@@ -3873,7 +3914,11 @@ window.addEventListener('message', event => {
         }
         return;
     }
-    if (data.kind === 'compat:snapshot') { if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta); return; }
+    if (data.kind === 'compat:snapshot') {
+        internLargeStringsInPlace(data.delta);
+        if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta);
+        return;
+    }
     if (data.kind === 'compat:reply') {
         const job = waiting.get(data.id); if (!job) return;
         waiting.delete(data.id); clearTimeout(job.timer);
@@ -3884,7 +3929,7 @@ window.addEventListener('message', event => {
             chat = [];
             metadata = { variables: {} };
             switchingSession = true;
-            try { applyDelta(data.handoff); }
+            try { internLargeStringsInPlace(data.handoff); applyDelta(data.handoff); }
             finally { switchingSession = false; }
             openingSession = snapshot.session;
             openingCommitted = false;
