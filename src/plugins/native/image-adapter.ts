@@ -4,11 +4,28 @@ import { detectRuntimeFlavor } from '../../core/platform-bridge';
 import { fromBase64, readLimited, toBase64 } from './bytes';
 import { httpEndpoint, type Connection } from './connections';
 import { PluginApiError } from './errors';
-import { composition, dimensions, novelImage, novelRequest, safeAvoidClause, workflow } from './image-protocol';
+import { composition, describeReference, dimensions, imageProtocol, isNovelAiV5, novelImage, novelRequest, safeAvoidClause, supportsGroupReferences, workflow, type ImagePromptReceipt } from './image-protocol';
 import { mediaLimit } from './media';
 import { resolveReference } from './media-ref';
 
-async function normalizeReferenceBlob(blob: Blob, protocol: string, role: string): Promise<Blob> {
+const novelV5PortraitReferenceSizes: [number, number][] = [
+    ...Array.from({ length: 13 }, (_, index): [number, number] => [256, 4096 - index * 64]),
+    [320, 3264], [320, 3200], [320, 3136], [320, 3072], [320, 3008], [320, 2944], [320, 2880], [320, 2816], [320, 2752],
+    [384, 2688], [384, 2624], [384, 2560], [384, 2496], [384, 2432], [384, 2368],
+    [448, 2304], [448, 2240], [448, 2176], [448, 2112], [512, 2048], [512, 1984], [512, 1920], [512, 1856],
+    [576, 1792], [576, 1728], [576, 1664], [640, 1600], [640, 1536], [704, 1472], [704, 1408],
+    [768, 1344], [768, 1280], [832, 1216], [896, 1152], [960, 1088], [1024, 1024],
+];
+
+function novelV5ReferenceSize(width: number, height: number): [number, number] {
+    const ratio = Math.log(Math.min(width, height) / Math.max(width, height));
+    const distance = ([candidateWidth, candidateHeight]: [number, number]) => Math.abs(ratio - Math.log(candidateWidth / candidateHeight));
+    const [targetWidth, targetHeight] = novelV5PortraitReferenceSizes.reduce((best, candidate) =>
+        distance(candidate) < distance(best) ? candidate : best);
+    return width > height ? [targetHeight, targetWidth] : [targetWidth, targetHeight];
+}
+
+async function normalizeReferenceBlob(blob: Blob, protocol: string, role: string, novelV5: boolean, group: boolean): Promise<Blob> {
     if (typeof createImageBitmap !== 'function' || typeof OffscreenCanvas === 'undefined') return blob;
     let bitmap: ImageBitmap;
     try {
@@ -18,6 +35,19 @@ async function normalizeReferenceBlob(blob: Blob, protocol: string, role: string
     }
     try {
         if (protocol === 'novelai' && role === 'character') {
+            if (novelV5) {
+                const [width, height] = novelV5ReferenceSize(bitmap.width, bitmap.height);
+                if (width === bitmap.width && height === bitmap.height) return blob;
+                const scale = group ? Math.min(width / bitmap.width, height / bitmap.height) : Math.max(width / bitmap.width, height / bitmap.height);
+                const drawWidth = Math.round(bitmap.width * scale);
+                const drawHeight = Math.round(bitmap.height * scale);
+                const canvas = new OffscreenCanvas(width, height);
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return blob;
+                if (group) { ctx.fillStyle = '#000000'; ctx.fillRect(0, 0, width, height); }
+                ctx.drawImage(bitmap, -Math.floor((drawWidth - width) / 2), -Math.floor((drawHeight - height) / 2), drawWidth, drawHeight);
+                return await canvas.convertToBlob({ type: 'image/png' });
+            }
             const ratio = bitmap.width / Math.max(1, bitmap.height);
             const [targetW, targetH] = ratio < 0.85 ? [1024, 1536] : ratio > 1.18 ? [1536, 1024] : [1472, 1472];
             const scale = Math.min(targetW / bitmap.width, targetH / bitmap.height);
@@ -59,35 +89,35 @@ export async function generateImage(
     permissions: Permission[],
     signal: AbortSignal,
 ) {
-    const rawProtocol = connection.providerKind ?? 'openai';
     const base = httpEndpoint(connection.baseUrl);
-    const protocol =
-        rawProtocol === 'openai' && (/moss/i.test(connection.model) || /(?:mosi\.cn|siliconflow)/i.test(base.hostname))
-            ? 'moss'
-            : rawProtocol;
+    const protocol = imageProtocol(connection.providerKind ?? 'openai', connection.model, base.hostname);
     const gateway = (await detectRuntimeFlavor()) === 'local-gateway';
     const root = base.href
         .replace(/\/(?:images\/(?:edits|generations)|ai\/generate-image|sdapi\/v1\/txt2img|prompt|chat\/completions)\/?$/, '')
         .replace(/\/$/, '');
 
-    const references = [...(data.references ?? [])];
+    const novelV5 = protocol === 'novelai' && isNovelAiV5(connection.model);
+    const references = (data.references ?? []).filter((item) => !novelV5 || item.role === 'character');
     for (const actor of data.actors ?? []) {
         if (actor.reference && !references.some((item) => JSON.stringify(item.image) === JSON.stringify(actor.reference))) {
             references.push({ image: actor.reference, role: 'character', subject: actor.name });
         }
     }
 
-    const refs: { blob: Blob; role: string; subject?: string; weight: number }[] = [];
+    if (references.some(reference => reference.members) && (!connection.supportsComboRef || !connection.maxRefImages || references.length > connection.maxRefImages || !supportsGroupReferences(protocol))) {
+        throw new PluginApiError('INVALID_ARGUMENT', '此图片连接未启用组合参考图，或参考图数量超过上限');
+    }
+    const refs: (Omit<NonNullable<ImageModelRequest['references']>[number], 'image'|'weight'> & { blob: Blob; weight: number })[] = [];
     if (protocol !== 'moss') {
         let total = 0;
         for (const ref of references) {
             try {
                 const rawBlob = await resolveReference(owner, ref.image, permissions, signal);
-                const blob = await normalizeReferenceBlob(rawBlob, protocol, ref.role);
+                const blob = await normalizeReferenceBlob(rawBlob, protocol, ref.role, novelV5, !!ref.members);
                 if ((total += blob.size) > mediaLimit) throw new Error('参考图合计超过 20 MiB');
-                refs.push({ blob, role: ref.role, subject: ref.subject, weight: ref.weight ?? 0.8 });
+                refs.push({ blob, role: ref.role, subject: ref.subject, members: ref.members, weight: ref.weight ?? 0.8 });
             } catch (error) {
-                if (signal.aborted || error instanceof PluginApiError) throw error;
+                if (data.singleSubmission || signal.aborted || error instanceof PluginApiError) throw error;
                 if (error instanceof Error && error.message === '参考图合计超过 20 MiB') throw error;
                 console.warn('[lumina] 跳过不可用的参考图:', error);
             }
@@ -230,25 +260,37 @@ export async function generateImage(
     const avoid = safeAvoidClause(data.negativePrompt);
     const naturalPrompt = avoid ? `${prompt}\nAvoid: ${avoid}` : prompt;
     const size = dimensions(data);
+    const receipt = (positive?: string, negative?: string, extra: ImagePromptReceipt['sections'] = []): ImagePromptReceipt => ({
+        model: connection.model,
+        sections: [...(positive ? [{ label: '正向提示词', text: positive }] : []), ...(negative ? [{ label: '负向提示词', text: negative }] : []), ...extra],
+    });
 
     if (protocol === 'novelai') {
         const encodedRefs = await encoded();
+        let body = novelRequest(connection.model, data, encodedRefs, seed);
         let response: Response;
         if (encodedRefs.length) {
-            response = await sendRequest('ai/generate-image', novelRequest(connection.model, data, encodedRefs, seed));
+            response = await sendRequest('ai/generate-image', body);
             if (!response.ok) {
                 await response.body?.cancel();
-                if ([400, 402, 403].includes(response.status)) {
-                    response = await request('ai/generate-image', novelRequest(connection.model, data, [], seed));
+                if (!data.singleSubmission && [400, 402, 403].includes(response.status)) {
+                    body = novelRequest(connection.model, data, [], seed);
+                    response = await request('ai/generate-image', body);
                 } else {
                     throw new Error(`生图服务返回 ${response.status}`);
                 }
             }
         } else {
-            response = await request('ai/generate-image', novelRequest(connection.model, data, [], seed));
+            response = await request('ai/generate-image', body);
         }
+        const actorSections = body.parameters.v4_prompt?.caption.char_captions.flatMap((actor, index) => {
+            const name = data.actors?.[index]?.name || `角色 ${index + 1}`;
+            const negative = body.parameters.v4_negative_prompt?.caption.char_captions[index]?.char_caption;
+            return [{ label: `${name} · 正向`, text: actor.char_caption }, ...(negative ? [{ label: `${name} · 负向`, text: negative }] : [])];
+        });
         return {
             seed,
+            promptReceipt: receipt(body.input, body.parameters.negative_prompt, actorSections),
             blob: novelImage(
                 new Uint8Array(
                     await (
@@ -260,10 +302,10 @@ export async function generateImage(
     }
 
     if (protocol === 'gemini') {
-        const parts: Record<string, unknown>[] = [];
-        for (const item of await encoded()) {
+        const parts: ({ text: string } | { inlineData: { mimeType: string; data: string } })[] = [];
+        for (const [index, item] of (await encoded()).entries()) {
             parts.push(
-                { text: `${item.role} reference: ${item.subject ?? ''}` },
+                { text: item.members ? describeReference(item, index) : `${item.role} reference: ${item.subject ?? ''}` },
                 { inlineData: { mimeType: item.blob.type, data: item.data } },
             );
         }
@@ -279,7 +321,8 @@ export async function generateImage(
             },
         );
         const image = result.candidates?.[0]?.content?.parts?.find((part: { inlineData?: unknown }) => part.inlineData)?.inlineData;
-        return { blob: fromImage(image?.data, image?.mimeType) };
+        return { blob: fromImage(image?.data, image?.mimeType), promptReceipt: receipt(naturalPrompt, undefined, parts.flatMap((part, index) =>
+            'text' in part && index < parts.length - 1 ? [{ label: `参考图 ${index / 2 + 1} · 说明`, text: part.text }] : [])) };
     }
 
     if (protocol === 'webui') {
@@ -297,7 +340,7 @@ export async function generateImage(
                 },
             }),
         });
-        return { blob: fromImage(result.images?.[0]), seed: JSON.parse(result.info ?? '{}').seed ?? seed };
+        return { blob: fromImage(result.images?.[0]), seed: JSON.parse(result.info ?? '{}').seed ?? seed, promptReceipt: receipt(prompt, data.negativePrompt) };
     }
 
     if (protocol === 'comfyui') {
@@ -334,6 +377,11 @@ export async function generateImage(
             if (image) {
                 return {
                     seed,
+                    promptReceipt: receipt(undefined, undefined, (['prompt', 'negativePrompt'] as const).flatMap(slot => {
+                        const edge = slots[slot];
+                        const text = edge && graph[edge[0]].inputs[edge[1]];
+                        return typeof text === 'string' && text ? [{label:slot === 'prompt' ? '工作流注入 · 正向' : '工作流注入 · 负向',text}] : [];
+                    })),
                     blob: await readLimited(
                         await request('view?' + new URLSearchParams({ filename: image.filename, subfolder: image.subfolder, type: image.type })),
                         mediaLimit,
@@ -379,14 +427,14 @@ export async function generateImage(
             (typeof result.output?.url === 'string' ? { url: result.output.url } : undefined);
         const resolvedSeed = typeof result.seed === 'number' ? result.seed : seed;
         if (typeof image?.url === 'string') {
-            return { seed: resolvedSeed, blob: await fetchResultUrl(image.url) };
+            return { seed: resolvedSeed, blob: await fetchResultUrl(image.url), promptReceipt: receipt(body.prompt, body.negative_prompt) };
         }
-        return { seed: resolvedSeed, blob: fromImage(image?.b64_json) };
+        return { seed: resolvedSeed, blob: fromImage(image?.b64_json), promptReceipt: receipt(body.prompt, body.negative_prompt) };
     }
 
     const body = {
         model: connection.model,
-        prompt: naturalPrompt,
+        prompt: refs.some(item => item.members) ? `${refs.map(describeReference).join('\n')}\n${naturalPrompt}` : naturalPrompt,
         ...(data.size || data.aspectRatio ? { size: data.size ?? `${size.width}x${size.height}` } : {}),
     };
     type OpenAiImagePayload = {
@@ -405,10 +453,11 @@ export async function generateImage(
             if (editImage?.url || editImage?.b64_json) {
                 result = parsed;
             } else {
+                if (data.singleSubmission) throw new Error('图片回执未知，不自动再次提交');
                 result = await json('images/generations', body);
             }
         } else {
-            if ([401, 403, 429].includes(editRes.status)) {
+            if (data.singleSubmission || [401, 403, 429].includes(editRes.status)) {
                 const detail = await readErrorDetail(editRes);
                 throw new Error(detail ? `生图服务返回 ${editRes.status}（${detail}）` : `生图服务返回 ${editRes.status}`);
             }
@@ -423,9 +472,9 @@ export async function generateImage(
     if (typeof image?.url === 'string') {
         const dataUri = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\s]+)$/i.exec(image.url.trim());
         if (dataUri) {
-            return { blob: fromImage(dataUri[2].replace(/\s+/g, ''), dataUri[1].toLowerCase()) };
+            return { blob: fromImage(dataUri[2].replace(/\s+/g, ''), dataUri[1].toLowerCase()), promptReceipt: receipt(body.prompt) };
         }
-        return { blob: await fetchResultUrl(image.url) };
+        return { blob: await fetchResultUrl(image.url), promptReceipt: receipt(body.prompt) };
     }
-    return { blob: fromImage(image?.b64_json) };
+    return { blob: fromImage(image?.b64_json), promptReceipt: receipt(body.prompt) };
 }

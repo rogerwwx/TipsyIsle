@@ -15,8 +15,14 @@ import { callVm } from './vm-client';
 import { isPromptMode, vmLimits, type VmMode } from './vm-protocol';
 import { untilAbort } from './abortable';
 import { PluginApiError } from './errors';
+import { conflict, sliceInt } from './edits';
 import { callPlatform } from './platform-api';
 import { storyChangeCursor, watchStoryChanges } from './events';
+import { mediaRefSchema } from './image-protocol';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
+import { indexPartition, indexSlot } from './profile-extensions';
+import { attachmentRecord } from './attachment-record';
+import { resolveContentMode } from '../../../packages/plugin-sdk/lumina-content';
 
 const smallId = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const text = (size: number) => z.string().max(size);
@@ -32,6 +38,8 @@ const panelSchema = z.strictObject({
         z.strictObject({ type: z.literal('list'), items: z.array(text(2000)).max(24) }),
         z.strictObject({ type: z.literal('table'), columns: z.array(label).min(1).max(12), rows: z.array(z.array(text(2000)).max(12)).max(100) }),
         z.strictObject({ type: z.literal('media'), id: z.string().max(480), label, caption: text(240).optional(), meta: text(120).optional(), featured: z.boolean().optional() }),
+        z.strictObject({ type: z.literal('image-prompt'), id: z.uuid(), archived: text(4000).optional(), expanded: z.boolean().optional() }),
+        z.strictObject({ type: z.literal('reference'), image: mediaRefSchema.optional(), label, caption: text(240).optional() }),
         z.strictObject({ type: z.literal('notice'), text: text(1200), tone: z.enum(['info', 'success', 'warning']).optional() }),
         z.strictObject({ type: z.literal('badges'), items: z.array(z.strictObject({ label, value: text(120).optional(), tone: z.enum(['default', 'accent', 'muted']).optional() })).min(1).max(12) }),
         z.strictObject({ type: z.literal('filmstrip'), label: label.optional(), items: z.array(z.strictObject({ id: z.string().max(480), label, caption: text(160).optional(), active: z.boolean().optional(), actionId: smallId.optional(), value: text(120).optional() })).min(1).max(16) }),
@@ -55,8 +63,8 @@ const panelSchema = z.strictObject({
     task: z.strictObject({ id: text(480).min(1), onFinished: smallId.optional() }).optional(),
 });
 const scopeSchema = z.enum(['device', 'route', 'reply']);
-type Invocation = { mode: Exclude<VmMode, 'verify' | 'migrate'>; input: CommandInput | GenerationInput | ReplySaved | RouteChanged | PromptStageInput | ServiceInput | ToolInput | JobContext | MediaAction | ReplyCheckpoint | { cursor: string }; view: StoryView; plugin: InstalledPlugin;
-    target?: MessageRef; id: string; external?: AbortSignal };
+type Invocation = { mode: Exclude<VmMode, 'verify' | 'migrate' | 'personaImage' | 'indexReferences' | 'prepareAttachment' | 'compileAttachment'>; input: CommandInput | GenerationInput | ReplySaved | RouteChanged | PromptStageInput | ServiceInput | ToolInput | JobContext | MediaAction | ReplyCheckpoint | { cursor: string }; view: StoryView; plugin: InstalledPlugin;
+    target?: MessageRef; id: string; external?: AbortSignal; indexRefresh?: boolean };
 
 function parsePanel(value: unknown): Panel | null {
     if (value === null) return null;
@@ -72,6 +80,13 @@ function parsePanel(value: unknown): Panel | null {
 export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
     const { plugin, mode, view, target, external } = call;
     const id = plugin.manifest.id;
+    const lumina = id === LUMINA_PLUGIN_ID;
+    const commandInput = mode === 'command' && lumina ? call.input as CommandInput : undefined;
+    const mediaCommand = commandInput && ['bind-reference', 'bind-combo'].includes(commandInput.id) ? commandInput.media : undefined;
+    const inlineJob = mode === 'job' && lumina && typeof ((call.input as JobContext).payload as { inline?: unknown } | undefined)?.inline === 'number';
+    const bindingPersonaId = view.persona?.avatar_id;
+    const indexCommand = mode === 'command' ? call.input as CommandInput : undefined;
+    const referencePanel = !!indexCommand && indexSlot(plugin)?.commands.includes(indexCommand.id) === true;
     const phase = mode === 'command' ? `操作 · ${(call.input as CommandInput).id}` : ({ replySaved: '回复已保存', routeChanged: '路线已切换', contribute: '生成补充',
         beforeScan: '世界书扫描前', afterScan: '世界书扫描后', storyChanged: '存档已更新', tool: '模型工具', service: '插件服务', job: '后台作业', checkpoint: '段落闭合', mediaAction: '插图操作' })[mode];
     const timeout = mode === 'job' ? 360_000 : mode === 'command' ? vmLimits.commandWall : isPromptMode(mode) ? vmLimits.contributionWall : mode === 'tool' ? vmLimits.toolWall : mode === 'service' ? vmLimits.serviceWall : vmLimits.eventWall;
@@ -89,6 +104,7 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
         check();
         const permitted = (p: Permission) => { if (!plugin.grants.includes(p)) throw new PluginApiError('PERMISSION_DENIED', `未授予权限：${p}`); };
         let devicePromise: ReturnType<typeof loadPluginDevice> | undefined;
+        let jobView: Promise<StoryView> | undefined;
         let draft: string | undefined;
         const maps = new Map<StorageScope, { before?: PluginBucket; current: PluginBucket; changed: boolean }>();
         let count = 0;
@@ -106,6 +122,7 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
         const rpc = (method: string, args: unknown) => {
             const work = pending.then(async () => {
                 check();
+                if (call.indexRefresh && !['host.capabilities','story.referenceIndex','story.getMessage','story.visualSources','story.participants','story.readMessages','story.readText','storage.read','media.read'].includes(method)) throw new PluginApiError('PERMISSION_DENIED','索引自动刷新只能读取数据');
                 switch (method) {
                     case 'replyMedia.developing': {
                         permitted('ui.surface'); permitted('media.manage');
@@ -124,7 +141,18 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                         throw new PluginApiError('PERMISSION_DENIED', '临时槽只用于本轮生成');
                     }
                     case 'story.visualSources': {
-                        permitted('assets.read');permitted('story.read');return (await import('./media-ref')).visualSources();
+                        permitted('assets.read');permitted('story.read');return (await import('./media-ref')).visualSources(resolveContentMode(lumina && plugin.settings.nsfw_mode));
+                    }
+                    case 'story.referenceIndex': {
+                        if (!referencePanel || !view.route) throw new PluginApiError('PERMISSION_DENIED','仅限已声明的索引面板');
+                        permitted('index.manage'); permitted('story.history'); permitted('story.read'); permitted('storage.reply'); permitted('assets.read');
+                        currentRoute();
+                        const {cutoff, reset, ...catalog}=z.strictObject({known:z.array(z.object({name:text(480),aliases:z.array(text(480)).max(128)})).max(1024),speakers:z.array(text(480)).max(128),cutoff:sliceInt,reset:z.boolean()}).parse(args);
+                        return (await import('./reference-index')).referenceIndexPage(plugin,view,catalog,cutoff,reset && indexCommand?.action?.id==='rebuild');
+                    }
+                    case 'story.participants': {
+                        permitted('story.read'); permitted('assets.read');
+                        return (await import('./media-ref')).participants(mode === 'job' && lumina ? { profile: view.persona } : undefined);
                     }
                     case 'jobs.awaitReply': {
                         permitted('jobs.run'); const key=(call.input as JobContext).generationId, state=key && generationState(key);
@@ -166,7 +194,36 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                     case 'story.getMessage': {
                         permitted('story.read');
                         const ref = refSchema.parse(args);
-                        return storyMessage(view, ref) ?? (mode === 'job' ? storyMessage(liveStory(), ref) : null);
+                        if (inlineJob && view.route) {
+                            permitted('story.history');
+                            const route = view.route;
+                            jobView ??= import('./story-data').then(async ({ readChat, resolveRoute }) => {
+                                const loaded = await resolveRoute(await readChat(route.chatId), route);
+                                return { ...view, path: loaded.path };
+                            });
+                            return storyMessage(await untilAbort(jobView, task.signal), ref);
+                        }
+                        const live = mode === 'job' ? liveStory() : undefined;
+                        if (lumina && live?.route?.chatId === view.route?.chatId && live?.route?.routeId === view.route?.routeId) return live ? storyMessage(live, ref) : null;
+                        return storyMessage(view, ref) ?? (live ? storyMessage(live, ref) : null);
+                    }
+                    case 'story.replyAttachment': {
+                        permitted('story.read');permitted('storage.reply');
+                        if(!plugin.manifest.replyAttachment || !target || !sameMessageRef(target,refSchema.parse(args)))return null;
+                        let source=view;
+                        if(mode==='job' && view.route){
+                            permitted('story.history');const route=view.route;
+                            jobView??=import('./story-data').then(async({readChat,resolveRoute})=>({...view,path:(await resolveRoute(await readChat(route.chatId),route)).path}));
+                            source=await untilAbort(jobView,task.signal);
+                        }
+                        const node=findStoryMessage(source,target);
+                        return node && !node.isHidden ? attachmentRecord(node,target,plugin)?.value??null : null;
+                    }
+                    case 'story.inlinePlan': {
+                        permitted('story.read'); permitted('storage.reply');
+                        if (!lumina || !target || !sameMessageRef(target, refSchema.parse(args))) return null;
+                        const saved = findStoryMessage(view,target)?.luminaDirections?.[target.swipeId];
+                        return saved?.owner === plugin.fingerprint && saved.plan.revision === target.revision ? saved.plan : null;
                     }
                     case 'storage.read': {
                         const data = await bucket(scopeSchema.parse(args));
@@ -180,6 +237,30 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                         const next = await applyPluginPatch(data.current, patch, `${call.id}:${++count}`);
                         data.changed ||= data.current !== next; data.current = next;
                         return null;
+                    }
+                    case 'storage.patchDevice': {
+                        if (!persistent) throw new PluginApiError('PERMISSION_DENIED', '当前阶段只能读取存储');
+                        permitted('storage.device');
+                        if (maps.get('device')?.changed) throw new PluginApiError('STORAGE_CONFLICT', '设备存储已有待提交的改动');
+                        const { expectedVersion, patch } = z.strictObject({ expectedVersion: sliceInt, patch: z.unknown() }).parse(args);
+                        return enqueuePersistentOperation(async () => {
+                            check();
+                            const device = await loadPluginDevice(plugin);
+                            const before = await readPluginBucket(pkg, device.bucket, 'device', task.signal);
+                            const after = await applyPluginPatch(before, patch, `${call.id}:${++count}`);
+                            if (after !== before && before.version !== expectedVersion) {
+                                maps.delete('device'); devicePromise = undefined;
+                                throw conflict();
+                            }
+                            check();
+                            if (after !== before) {
+                                const next = { ...device, bucket: after };
+                                await platformStorage.saveSnapshots({ [deviceKey(id)]: next }, false);
+                                rememberPluginDevice(id, next);
+                            }
+                            maps.delete('device'); devicePromise = undefined;
+                            return { version: after.version, values: after.values };
+                        });
                     }
                     case 'ui.replaceDraft':
                         permitted('composer.draft');
@@ -204,14 +285,17 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
             return work;
         };
         const output = await callVm({ mode, code: pkg.code, input: call.input,
-            api: { hostApi: supportedHostApi(plugin.manifest), context: { story: view.ref, target, route: view.route ?? null }, settings: plugin.settings } }, task.signal, rpc);
+            api: { hostApi: supportedHostApi(plugin.manifest), context: { story: view.ref, target, route: view.route ?? null }, settings: plugin.settings, referenceIndex:referencePanel, checkImageReference: mode === 'job' && plugin.grants.includes('jobs.run') && plugin.grants.includes('models.use') } }, task.signal, rpc);
         check();
         let result: unknown;
         if (mode === 'command') {
             if (output !== null) permitted('ui.panel');
             const panel = parsePanel(output);
             if (panel?.layout) permitted('ui.surface');
-            if (panel?.blocks?.some(block => block.type === 'media')) permitted('media.manage');
+            if (panel?.blocks?.some(block => block.type === 'media' || block.type === 'image-prompt')) permitted('media.manage');
+            for (const block of panel?.blocks ?? []) {
+                if (block.type === 'reference' && block.image) permitted(block.image.source === 'media' ? 'media.manage' : 'assets.read');
+            }
             result = panel;
             if (legacy) { currentRoute(); checkTarget(); }
         } else if (mode === 'contribute') result = output === null ? null : z.strictObject({ text: text(2600) }).parse(output).text.trim() || null;
@@ -231,6 +315,25 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                 check();
                 if (device && currentPluginDevice(id) !== devicePromise) throw new PluginApiError('STORAGE_CONFLICT', '插件设置或设备数据已改变，请重试');
                 if (route || reply || legacy) { currentRoute(); checkTarget(); }
+                if (mediaCommand && (commandInput?.id === 'bind-reference' ? device || route : route)) {
+                    currentRoute(); checkTarget();
+                    const live = liveStory();
+                    if (device && commandInput?.id === 'bind-reference' && bindingPersonaId !== live.persona?.avatar_id) throw new PluginApiError('STALE_ROUTE', '当前生效的个人资料已改变，请重新打开菜单');
+                    const items = replyBuckets(live, target)?.[id]?.values.replyMedia;
+                    const valid = Array.isArray(items) && items.some(item => {
+                        if (!item || typeof item !== 'object' || Array.isArray(item) || item.slotId !== mediaCommand.slotId || item.status !== 'ready' || !Array.isArray(item.takes)) return false;
+                        const active = Math.min(Number(item.activeTake ?? 0), item.takes.length - 1);
+                        return item.takes.some((take, index) => take && typeof take === 'object' && !Array.isArray(take) && take.id === mediaCommand.id
+                            && (commandInput?.id !== 'bind-combo' || index === active));
+                    });
+                    if (!valid) {
+                        throw new PluginApiError('STALE_REPLY', '当前插图已改变，请重新打开菜单');
+                    }
+                }
+                if (route && commandInput?.id === 'darkroom' && commandInput.action?.id === 'save-combo'
+                    && replyBuckets(liveStory(), target)?.[id]?.version !== replyBuckets(view, target)?.[id]?.version) {
+                    throw new PluginApiError('STALE_REPLY', '当前插图已改变，请重新打开暗房');
+                }
             };
             if (route || reply) {
                 await commitPluginStory({ view, target, pluginId: id, route, reply, check: ready,
@@ -250,50 +353,75 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
 }
 
 export interface PluginCommand { key: string; plugin: InstalledPlugin; spec: CommandDeclaration }
-export function listNativeCommands(location: CommandDeclaration['location'], view = liveStory(), target?: MessageRef): PluginCommand[] {
+export function listNativeCommands(location: CommandDeclaration['location'], view = liveStory(), target?: MessageRef, fromMedia = false): PluginCommand[] {
     const node = target ? findStoryMessage(view, target) : view.path.at(-1);
     if (location !== 'workspace' && (!view.ref || view.busy || target && (!node || !settled(node)))) return [];
-    return activePlugins().flatMap(plugin => (plugin.manifest.commands ?? []).filter(spec => spec.location === location
+    return activePlugins().flatMap(plugin => (plugin.manifest.commands ?? []).filter(spec => spec.location === location && (!spec.replyMediaLabel || fromMedia)
         && (!spec.role || node?.role === spec.role) && (!spec.latestOnly || !!node && sameMessageRef(view.ref?.head, messageRef(node))))
         .map(spec => ({ key: `${plugin.manifest.id}:${spec.id}`, plugin, spec })));
 }
 
-export interface CommandSession { command: PluginCommand; view: StoryView; target?: MessageRef }
+export interface CommandSession { command: PluginCommand; view: StoryView; target?: MessageRef; media?: CommandInput['media']; reading?: MessageRef }
 export function watchNativeCommand(session: CommandSession, invalidate: () => void): () => void {
+    const legacy = supportedHostApi(session.command.plugin.manifest) === '1.0.0';
+    const tracksStory = legacy || !!session.command.spec.replyMediaLabel || session.reading !== undefined || !!indexSlot(session.command.plugin)?.commands.includes(session.command.spec.id);
     const check = () => {
-        try { assertPluginActive(session.command.plugin); if (supportedHostApi(session.command.plugin.manifest) === '1.0.0') assertCurrentStory(session.view, liveStory()); }
+        try { assertPluginActive(session.command.plugin); if (tracksStory) assertCurrentStory(session.view, liveStory(), legacy); }
         catch { invalidate(); }
     };
-    const offStory = supportedHostApi(session.command.plugin.manifest) === '1.0.0' ? watchStory(check) : () => {};
+    const offStory = tracksStory ? watchStory(check) : () => {};
     const offPlugin = nativePluginStore.subscribe(check);
     check();
     return () => { offStory(); offPlugin(); };
 }
-export async function runNativeCommand(session: CommandSession, signal: AbortSignal, action?: CommandInput['action']): Promise<Panel | null> {
+export async function runNativeCommand(session: CommandSession, signal: AbortSignal, action?: CommandInput['action'], indexRefresh=false): Promise<Panel | null> {
     const current = liveStory(), legacy = supportedHostApi(session.command.plugin.manifest) === '1.0.0';
-    if (legacy) assertCurrentStory(session.view, current);
-    const view = session.view;
-    const command = listNativeCommands(session.command.spec.location, view, session.target).find(item => item.key === session.command.key);
+    const fromMedia = !!session.command.spec.replyMediaLabel || !!session.media && session.command.plugin.manifest.id === LUMINA_PLUGIN_ID && session.command.spec.id === 'darkroom';
+    const commandId = session.command.spec.id, target = session.target;
+    const inline = target && commandId === 'darkroom' ? findStoryMessage(session.view, target)?.luminaDirections?.[target.swipeId] : undefined;
+    const comboPanel = indexSlot(session.command.plugin)?.commands.includes(commandId) || session.command.plugin.manifest.id === LUMINA_PLUGIN_ID && (commandId === 'combo-references'
+        || inline?.owner === session.command.plugin.fingerprint && inline.plan.revision === target?.revision);
+    if (legacy || fromMedia || session.reading || comboPanel) assertCurrentStory(session.view, current);
+    const view = fromMedia || session.reading || comboPanel ? current : session.view;
+    const command = listNativeCommands(session.command.spec.location, view, session.target, !!session.media).find(item => item.key === session.command.key);
     if (!command || command.plugin.digest !== session.command.plugin.digest || !canRun(command.plugin)) throw new Error('这个插件操作已不可用');
-    const target = session.target ?? view.ref?.head ?? undefined;
-    return await invokeNativePlugin({ mode: 'command', id: crypto.randomUUID(), input: { id: command.spec.id, target, action },
-        plugin: command.plugin, view, target, external: signal }) as Panel | null;
+    const commandTarget = target ?? view.ref?.head ?? undefined;
+    const media = fromMedia ? session.media : undefined;
+    const bind = command.plugin.manifest.id === LUMINA_PLUGIN_ID && commandId === 'bind-reference' && action?.id === 'bind';
+    for (let attempt=0;;attempt++) {
+        const latest=bind ? liveStory() : view;
+        if(bind)assertCurrentStory(view,latest);
+        try {return await invokeNativePlugin({ mode: 'command', id: crypto.randomUUID(), input: { id: command.spec.id, target: commandTarget, action, ...(media && { media }), ...(session.reading && { reading: session.reading }) },
+            plugin: command.plugin, view:latest, target: commandTarget, external: signal, indexRefresh }) as Panel | null;}
+        catch(error){if(!bind || attempt>=3 || !(error instanceof PluginApiError) || error.code!=='STORAGE_CONFLICT')throw error;}
+    }
 }
 
 export function notifyNativeReplySaved(view: StoryView, reply: MessageRef, kind: ReplySaved['kind']) {
     // Snapshot and durable acknowledgement are supplied by the workspace. LAN
     // restoration never produces a new event, even if the plugin is installed.
-    if (!view.ref || !findStoryMessage(view, reply)) return;
+    const node = findStoryMessage(view, reply);
+    if (!view.ref || !node) return;
     const event: ReplySaved = { id: `reply:${contentHash(JSON.stringify([view.ref.chatId, reply])).toString(36)}`, reply, kind };
     generationState(reply.messageId)?.save(event);
     void initializeNativePlugins().then(() => {
         for (const plugin of activePlugins()) if (plugin.manifest.events?.includes('story.replySaved')) {
+            const record=node.nativeAttachments?.[reply.swipeId]?.[plugin.manifest.id], spec=plugin.manifest.replyAttachment;
+            if(record && (record.owner!==plugin.fingerprint || !spec || record.version!==spec.version || plugin.settings[spec.modeSetting]!==spec.modeValue))continue;
+            if (plugin.manifest.id === LUMINA_PLUGIN_ID && node.luminaDirections?.[reply.swipeId] && plugin.settings.director_mode !== 'inline') continue;
             void invokeNativePlugin({ mode: 'replySaved', id: `${event.id}:${kind}`, input: event, plugin, view, target: reply }).catch(() => {});
         }
     }).catch(() => {});
 }
-export function notifyCheckpoint(view:StoryView,event:ReplyCheckpoint,signal:AbortSignal){
-    for(const plugin of activePlugins())if(plugin.grants.includes('story.events')&&plugin.manifest.events?.includes('story.replyCheckpoint'))void invokeNativePlugin({mode:'checkpoint',id:event.id,plugin,view,input:event,external:signal}).catch(()=>{});
+const acceptsNsfwCheckpoint = (plugin: InstalledPlugin) => plugin.manifest.id === LUMINA_PLUGIN_ID && resolveContentMode(plugin.settings.nsfw_mode) !== 'sfw';
+export function hasNsfwCheckpointListener() {
+    return activePlugins().some(plugin => acceptsNsfwCheckpoint(plugin) && plugin.grants.includes('story.events') && plugin.manifest.events?.includes('story.replyCheckpoint'));
+}
+export function notifyCheckpoint(view: StoryView, event: ReplyCheckpoint, signal: AbortSignal, nsfwMode = false) {
+    for (const plugin of activePlugins()) {
+        if (acceptsNsfwCheckpoint(plugin) !== nsfwMode || !plugin.grants.includes('story.events') || !plugin.manifest.events?.includes('story.replyCheckpoint')) continue;
+        void invokeNativePlugin({ mode: 'checkpoint', id: event.id, plugin, view, input: event, external: signal }).catch(() => {});
+    }
 }
 
 export function observeNativeRoutes() {
@@ -338,8 +466,27 @@ export function observeNativeRoutes() {
     watchStory(() => { if (!nativeStoryBusy()) queueMicrotask(deliver); });
     window.addEventListener('tipsy-sync-runtime-ready', deliver);
     window.addEventListener('tipsy-branch-operations-idle', deliver);
+    let resumeTimer:ReturnType<typeof setTimeout>|undefined;
+    const resumed=new Map<string,string>();
+    const resumeReferences=()=>{
+        if(resumeTimer || nativeStoryBusy())return;
+        resumeTimer=setTimeout(()=>{
+            resumeTimer=undefined;
+            const plugins=activePlugins().filter(plugin=>indexSlot(plugin) && ['index.manage','story.history','story.read','storage.reply','assets.read'].every(grant=>plugin.grants.some(value=>value===grant)));
+            const view=liveStory();if(view.busy)return;
+            for(const id of resumed.keys())if(!view.route || !plugins.some(plugin=>plugin.manifest.id===id)){resumed.delete(id);void import('./reference-index').then(mod=>mod.stopReferenceIndex(id));}
+            if(!view.route || !view.ref)return;
+            for(const plugin of plugins){
+                const id=plugin.manifest.id,stamp=JSON.stringify([view.ref.routeId,view.route.chatId,view.route.routeId,plugin.digest,indexPartition(plugin)]);
+                if(resumed.get(id)===stamp)continue;
+                resumed.set(id,stamp);void import('./reference-index').then(mod=>mod.resumeReferenceIndex(plugin,view)).catch(error=>reportPlugin(id,'恢复参考图索引','error',0,errorMessage(error)));
+            }
+        },400);
+    };
+    watchStory(resumeReferences);window.addEventListener('tipsy-branch-operations-idle',resumeReferences);window.addEventListener('tipsy-sync-runtime-ready',resumeReferences);resumeReferences();
     nativePluginStore.subscribe((state, old) => {
         if (state.catalog !== old.catalog || state.maintenance !== old.maintenance) {
+            resumeReferences();
             for (const item of old.catalog.plugins) if (!canRun(item) || !activePlugins().some(plugin => plugin.manifest.id === item.manifest.id && plugin.digest === item.digest)) delivered.delete(`${item.manifest.id}:${item.digest}`);
             queueMicrotask(deliver);
         }

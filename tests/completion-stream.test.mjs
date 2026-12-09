@@ -81,6 +81,16 @@ test('HTTP errors retain status and upstream error message', async (t) => {
   await assert.rejects(request(t, new Response('invalid key', { status: 401 })), /401.*invalid key/);
 });
 
+test('each swipe retains the reported finish reason in both SSE and JSON', async t => {
+  const choices = ['length','stop'].map((reason,index) => ({index,finish_reason:reason,message:{content:'reply'}}));
+  for (const stream of [true,false]) {
+    const response = stream ? sse(`data: ${JSON.stringify({choices})}\n\ndata: [DONE]\n\n`) : Response.json({choices});
+    const {result} = await request(t,response,{stream});
+    assert.equal(result.finishReason,'length');
+    assert.deepEqual(result.candidates.map(candidate=>candidate.finishReason),['length','stop']);
+  }
+});
+
 test('abort cancels stream and releases reader', async (t) => {
   const controller = new AbortController();
   let cancelled = false;

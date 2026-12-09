@@ -35,6 +35,7 @@ export async function pack(folder, filename, out, outputDirectory = '.') {
         try { await stat(path.join(directory, source)); }
         catch (error) { if (error.code !== 'ENOENT') throw error; source = entry; }
         const result = await build({ absWorkingDir: directory, entryPoints: [source], bundle: true, write: false,
+            loader:{'.md':'text','.txt':'text'},
             format: 'iife', globalName: `globalThis.${guestExports}`, target: 'es2020', platform: 'neutral',
             mainFields: ['module', 'main'], legalComments: 'inline', charset: 'utf8', minify: true, metafile: true });
         if (Object.values(result.metafile.outputs).some(output => output.imports.length)) throw new Error('插件入口必须能够独立运行，不能保留外部模块导入');

@@ -10,6 +10,7 @@ import { APPEARANCE_SNAPSHOT, appearanceStore, decodeAppearance, isAppearanceLib
 import { listChatArchives, loadChatArchive, summarizeChat, type ArchivedChat } from '../../store/chat-archives';
 import { enqueuePersistentOperation, persistStateTransaction, registeredSnapshots } from '../../store/persistence';
 import { lanControl, requestPeer } from './transport';
+import { requireLocalNetwork } from '../native-runtime';
 import { SYNC_KEY, copySyncState, revise, mergeRevisions, materializeValue, canonical, sameAuthorStory, sameRevisionValue, authToken, type SyncState, type SyncPacket, type SyncOptions, type LanStatus, type SealedPacket } from './protocol';
 import { carryNativePluginState } from './story-merge';
 import { captureGalleries, applyGalleries } from './galleries';
@@ -449,10 +450,37 @@ async function applyInbox(repairGuides = false, resolution?: SyncRevision, force
 }
 
 async function openListener() {
+    await requireLocalNetwork();
     state.hostingSecret ??= newSecret();
     host = await lanControl('start', { deviceId: state.deviceId, name: state.deviceName, secret: state.hostingSecret, token: await authToken(state.hostingSecret) });
     publishedIv = undefined;
-    await saveState(); publishView('正在发现附近设备');
+    await saveState(); lanSyncStore.setState({ error: '' }); publishView('正在发现附近设备');
+}
+function prepareSyncHistory(): Promise<void> {
+    return historyLoading ??= (async () => {
+        for (const record of Object.values(state.records)) {
+            if (!record.id.includes('~')) continue;
+            const value = materializeValue(record);
+            if (!sameRevisionValue(value, record.value)) revise(state, record.id, value);
+            else if (!state['copyMigration'] && !record.version.startsWith('copy-')) {
+                record.ancestors = [...record.ancestors, record.version]; record.version = crypto.randomUUID();
+            }
+        }
+        state['copyMigration'] = true;
+        dirty = true; await capturePending(); await saveState();
+        const archives = cache.chat_archive_index ?? [];
+        for (let offset = 0; offset < archives.length; offset += 4) {
+            await waitForSyncQuiet(() => manualSyncRequested);
+            await new Promise(resolve => setTimeout(resolve, 0));
+            await Promise.all(archives.slice(offset, offset + 4).map(async item => {
+                if (state.records[`chat:${item.id}`] || Object.hasOwn(cache, `chat_archive:${item.id}`)) return;
+                const chat = await loadChatArchive(item.id);
+                if (chat && (cache.chat_archive_index ?? []).some(summary => summary.id === item.id)) cache = { ...cache, [`chat_archive:${item.id}`]: chat };
+            }));
+        }
+        dirty = true; await capturePending(); historyReady = true;
+        await applyInbox(true); scheduleChangedSync();
+    })().catch(error => { historyLoading = undefined; historyReady = false; lanSyncStore.setState({ error: String(error) }); throw error; });
 }
 export function initializeLanSync(): Promise<void> {
     return started ??= (async () => {
@@ -472,15 +500,6 @@ export function initializeLanSync(): Promise<void> {
         const snapshots = registeredSnapshots();
         cache = { ...snapshots, chat_archive_index: archiveIndex };
         references = snapshots;
-        for (const record of Object.values(state.records)) {
-            if (!record.id.includes('~')) continue;
-            const value = materializeValue(record);
-            if (canonical(value) !== canonical(record.value)) revise(state, record.id, value);
-            else if (record.id.includes('~') && !state['copyMigration'] && !record.version.startsWith('copy-')) {
-                record.ancestors = [...record.ancestors, record.version]; record.version = crypto.randomUUID();
-            }
-        }
-        state['copyMigration'] = true;
         registerSnapshotCommitHook(async (snapshots, sourceReferences) => {
             const shareable = (values: Record<string, unknown> = {}) => Object.fromEntries(Object.entries(values).filter(([key]) => !key.startsWith('native_plugin') && !isAppearanceLibrarySnapshot(key)));
             const sources = { ...cache, ...shareable(snapshots) };
@@ -500,24 +519,8 @@ export function initializeLanSync(): Promise<void> {
             if (wasBusy && !nowBusy) scheduleChangedSync();
             wasBusy = nowBusy;
         });
-        dirty = true; await capturePending(); await saveState();
-        historyLoading = (async () => {
-            // Yield between groups; normal startup does not wait for old conversation bodies.
-            const archives = cache.chat_archive_index ?? [];
-            for (let offset = 0; offset < archives.length; offset += 4) {
-                await waitForSyncQuiet(() => manualSyncRequested);
-                await new Promise(resolve => setTimeout(resolve, 0));
-                await Promise.all(archives.slice(offset, offset + 4).map(async item => {
-                    if (state.records[`chat:${item.id}`] || Object.hasOwn(cache, `chat_archive:${item.id}`)) return;
-                    const chat = await loadChatArchive(item.id);
-                    if (chat && (cache.chat_archive_index ?? []).some(summary => summary.id === item.id)) cache = { ...cache, [`chat_archive:${item.id}`]: chat };
-                }));
-            }
-            dirty = true; await capturePending(); historyReady = true;
-            await applyInbox(true); scheduleChangedSync();
-        })().catch(error => { lanSyncStore.setState({ error: String(error) }); throw error; });
-        void historyLoading.catch(() => {});
-        if (state.enabled) try { await openListener(); } catch (error) { lanSyncStore.setState({ error: String(error) }); }
+        dirty = true;
+        if (state.enabled) try { await openListener(); void prepareSyncHistory().catch(() => {}); } catch (error) { lanSyncStore.setState({ error: String(error) }); }
         const tick = () => { if (state.enabled && syncIsQuiet()) void cycle(false); };
         setInterval(tick, 15000);
         document.addEventListener('visibilitychange', () => { nextConnection = 0; tick(); });
@@ -534,7 +537,8 @@ async function waitCycle() { if (running) await running; }
 export async function refreshDevices() {
     await waitCycle();
     if (!state.enabled) await startHosting();
-    host = await lanControl('scan'); publishView();
+    else { await requireLocalNetwork(true); if (!host?.enabled) await openListener(); }
+    host = await lanControl('scan'); lanSyncStore.setState({ error: '' }); publishView();
 }
 export async function updateSyncOptions(options: Partial<SyncOptions>, name?: string) {
     await waitCycle();
@@ -546,17 +550,22 @@ export async function updateSyncOptions(options: Partial<SyncOptions>, name?: st
 }
 export async function startHosting() {
     await initializeLanSync(); await waitCycle();
-    state.enabled = true; await openListener(); nextConnection = 0;
+    await requireLocalNetwork(true);
+    const enabled = state.enabled;
+    state.enabled = true;
+    try { await openListener(); } catch (error) { state.enabled = enabled; throw error; }
+    nextConnection = 0;
     void cycle(false);
 }
 export async function stopHosting() {
     await waitCycle(); host = await lanControl('stop'); state.enabled = false;
-    await saveState(); lanSyncStore.setState({ online: false }); publishView('已暂停互通，配对关系保留');
+    await saveState(); lanSyncStore.setState({ online: false, error: '' }); publishView('已暂停互通，配对关系保留');
 }
 export async function pairDevice(address: string, secret: string, expectedId?: string) {
     await waitCycle();
     const normalized = new URL(address.includes('://') ? address.trim() : `http://${address.trim()}`);
     if (!normalized.port) normalized.port = '5192';
+    await requireLocalNetwork(true);
     const peer = { address: normalized.origin, secret: secret.replace(/\s/g, '') };
     const info = await requestPeer<{ deviceId: string; name: string; protocol: number }>(peer, 'hello');
     if (info.protocol !== 2) throw new Error('两端的故事分支版本不一致，请更新另一台设备后再同步');
@@ -575,7 +584,7 @@ export async function forgetPeer() {
 }
 export async function dismissConflict(id: string) { await waitCycle(); state.conflicts = state.conflicts.filter(item => item.id !== id); await saveState(); }
 export async function useConflict(id: string) {
-    await waitCycle(); const record = state.records[id], baseId = id.split('~')[0];
+    await waitCycle(); await prepareSyncHistory(); const record = state.records[id], baseId = id.split('~')[0];
     const next = copySyncState(state), value = structuredClone(record.value);
     if (value && /^(characters|presets|lorebooks):/.test(baseId)) { value.id = baseId.slice(baseId.indexOf(':') + 1); value.name = state.records[baseId]?.value?.name ?? value.name; }
     if (value && baseId.startsWith('personas:')) value.avatar_id = baseId.slice(9);
@@ -590,11 +599,13 @@ function cycle(force: boolean): Promise<void> {
     return running ??= (async () => {
         try {
             if (!syncRuntimeReady() || busy() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
-            if (!historyReady) { if (force) await historyLoading; else return; }
+            if (!state.enabled) { publishView('请先开启局域网互通'); return; }
+            if (!historyReady) { const prepare = prepareSyncHistory(); if (force) await prepare; else { void prepare.catch(() => {}); return; } }
             if (!syncRuntimeReady() || busy() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
             if (!state.enabled) { publishView('请先开启局域网互通'); return; }
             if (!force && !state.options.automatic) return;
             if (!host?.enabled) await openListener();
+            else await requireLocalNetwork();
             host = await lanControl('status');
             if (busy() || !syncRuntimeReady() || syncAssetsEditing() || !force && !syncIsQuiet()) return;
             const nearby = host.nearby?.find(item => item.deviceId === state.peer?.id);
@@ -645,9 +656,10 @@ function cycle(force: boolean): Promise<void> {
         } finally { publishView(); lanSyncStore.setState({ busy: false }); }
     })().finally(() => { running = undefined; });
 }
-export async function syncNow() {
+export async function syncNow(requestLocalAccess = false) {
     await waitCycle();
     if (!syncRuntimeReady() || busy() || syncAssetsEditing()) { publishView('请等待角色初始化、生成或编辑完成后再同步'); return; }
+    if (state.enabled && requestLocalAccess) await requireLocalNetwork(true);
     manualSyncRequested = true;
     try { await cycle(true); } finally { manualSyncRequested = false; }
 }
@@ -666,6 +678,7 @@ export async function finishWorldbookEditing() {
 export async function resolveWorldbookReview(id: string, choice: 'local' | 'remote', localVersion: string, remoteVersion: string) {
     await waitCycle();
     if (busy() || syncAssetsEditing()) throw new Error('请先结束剧情生成或资源编辑，再选择版本');
+    await prepareSyncHistory();
     await capturePending(); await applyInbox();
     const review = state.worldbookReviews?.[id];
     if (!review) return;

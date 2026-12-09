@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tipsy-index-cancel"
+description = "Enables the tipsy_index_cancel command without any pre-configured scope."
+commands.allow = ["tipsy_index_cancel"]
+
+[[permission]]
+identifier = "deny-tipsy-index-cancel"
+description = "Denies the tipsy_index_cancel command without any pre-configured scope."
+commands.deny = ["tipsy_index_cancel"]

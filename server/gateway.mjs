@@ -12,6 +12,7 @@ import { createVectorStore } from './vector-store.mjs';
 import { createModelAuth } from './model-auth.mjs';
 import { writeGallery, removeGallery } from './story-gallery.mjs';
 import { createLanSync } from './lan-sync.mjs';
+import { peerTimeoutMs, peerTimeoutMessage } from '../src/core/sync/lan-deadline.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, '..', 'data');
@@ -78,11 +79,20 @@ const server = http.createServer(async (req, res) => {
     const body = JSON.parse(await readBody(req));
     const destination = new URL(body.address);
     if (destination.protocol !== 'http:' || !/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/.test(destination.hostname)) throw new Error('请填写局域网 IPv4 地址');
-    const response = await fetch(`${destination.origin}/${body.route === 'hello' ? 'hello' : 'exchange'}`, {
-      method: body.route === 'hello' ? 'GET' : 'POST', headers: { Authorization: `Bearer ${body.secret}`, 'Content-Type': 'application/json' },
-      body: body.route === 'hello' ? undefined : JSON.stringify(body.packet), signal: AbortSignal.timeout(20000),
-    });
-    res.writeHead(response.status, { 'Content-Type': 'application/json' }); res.end(await response.text()); return;
+    const route = body.route === 'hello' ? 'hello' : 'exchange';
+    const signal = AbortSignal.timeout(peerTimeoutMs(route));
+    try {
+      const response = await fetch(`${destination.origin}/${route}`, {
+        method: route === 'hello' ? 'GET' : 'POST', headers: { Authorization: `Bearer ${body.secret}`, 'Content-Type': 'application/json' },
+        body: route === 'hello' ? undefined : JSON.stringify(body.packet), signal,
+      });
+      const result = await response.text();
+      res.writeHead(response.status, { 'Content-Type': 'application/json' }); res.end(result);
+    } catch (error) {
+      res.writeHead(signal.aborted ? 504 : 502, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({error: signal.aborted ? peerTimeoutMessage(route) : `局域网${route === 'hello' ? '握手' : '传输'}连接失败：${error.cause?.code ?? error.message}`}));
+    }
+    return;
   }
   const gallery = /^\/api\/tipsy-isle\/gallery\/([\w~-]+)$/.exec(url.pathname);
   if (gallery && (req.method === 'PUT' || req.method === 'DELETE')) {

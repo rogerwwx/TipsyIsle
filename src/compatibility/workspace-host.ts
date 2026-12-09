@@ -14,11 +14,12 @@ import { writeExtensionVariables, validateExtensionVariableId } from './extensio
 import { generateForHelper, stopHelperGeneration, helperModelList, proxyPresetSummaries } from './helper-generation';
 import { worldbookBindings, requestWorldbook, worldinfoSettings } from './worldbook-host';
 import { type CompatSnapshot } from './contracts';
+import { recordDiagnostic } from '../core/diagnostics';
 import { baibaiBody, baibaiBundleIds, baibaiBundles, baibaiHash, baibaiLeaf, pruneBaibaiSummaries } from './baibai-route';
 import { captureBaibaiVectorContext } from './baibai-vector-context';
 import { compatibilityRouteAddress, compatibilityRouteIsReplacingState } from './route-address';
 import { routeContent, routeMessageDataKey, routeMessageKey } from '../store/route-message-data';
-import { messageExtra } from './chat-message-codec';
+import { messageBaibaiLeafId } from './chat-message-codec';
 import {
     workspaceStore, authorMessageRevision, getActiveCharacter, getActiveChatMessages, getActiveLorebooks, getActivePreset, getActivePersona,
     formatMessageForDisplay, getMessageStreamPreview, getMessageComponentTargets, isMessageTemplatePending, appendChatMessage, editHelperChatMessage, deleteChatMessage, swipeChatMessage,
@@ -40,6 +41,9 @@ import { getScopedVariables, readScopedVariables, resolveMergedVariables, scoped
 import { executeSlashScript } from '../sandbox/slash-interpreter';
 import { evaluateMacros, regexRuleApplies } from '../pipeline/macro-regex-engine';
 import { globalRegexes } from '../store/global-regex-store';
+import { isInitialVariableEntry } from '../pipeline/initial-variables';
+import { renderBookFlags, renderFeatures, requiresMessageTemplates } from '../store/workspace/render-requirements';
+import { readMessageTemplate } from '../store/workspace/prompt';
 import { regexCatalog, replaceHostRegexes } from './regex-host';
 import { assetCatalog, requestAsset } from './asset-host';
 import { requestPersona } from './persona-host';
@@ -70,7 +74,19 @@ let personaSources: unknown[] = [];
 let cachedPersonas: CompatSnapshot['personas'] = [];
 let depthSources: unknown[] = [];
 let depthBoundaries: number[] = [];
-const messageCache = new Map<string, { node: unknown; dependencies: unknown[]; value: CompatSnapshot['messages'][number] }>();
+const messageCache = new Map<string, { node: unknown; dependencies: unknown[]; bookDependency?: ReturnType<typeof getActiveLorebooks>; value: CompatSnapshot['messages'][number] }>();
+let summaryCache: { path: ReturnType<typeof getActiveChatMessages>; metadata: NonNullable<CompatSnapshot['chatMetadata']>; value: CompatSnapshot['chatMetadata'] } | undefined;
+function routeMetadata(path: ReturnType<typeof getActiveChatMessages>, metadata: CompatSnapshot['chatMetadata']) {
+    if (!metadata?.baibai_book) { summaryCache = undefined; return metadata; }
+    if (summaryCache?.path === path && summaryCache.metadata === metadata) return summaryCache.value;
+    const leaves = new Set<string>();
+    for (const node of path) {
+        const id = messageBaibaiLeafId(node, metadata);
+        if (id) leaves.add(id);
+    }
+    const value = pruneBaibaiSummaries(metadata, leaves, path.length);
+    summaryCache = { path, metadata, value }; return value;
+}
 function context(): VariableScopeContext {
     const state = workspaceStore.getState();
     const last = getActiveChatMessages(state).at(-1);
@@ -79,10 +95,10 @@ function context(): VariableScopeContext {
 let snapshotSources: unknown[] = [];
 let cachedSnapshot: CompatSnapshot | undefined;
 let nativeMenu: NonNullable<CompatSnapshot['nativeMessageMenu']> = [];
-function snapshot(): CompatSnapshot {
+export function workspaceCompatibilitySnapshot(timing?: { floorsMs: number; checked: number; refreshed: number }): CompatSnapshot {
     const state = workspaceStore.getState();
     const replacing = compatibilityRouteIsReplacingState(state);
-    const sources = [replacing, state.branchEpoch, state.chatMetadata, state.characters, state.activeCharacterId, state.activeChatId, state.activeLeafId, authorMessageRevision(state.messages),
+    const sources = [replacing, state.branchEpoch, state.sessionKind, state.streamDisplayModes, state.chatMetadata, state.characters, state.activeCharacterId, state.activeChatId, state.activeLeafId, authorMessageRevision(state.messages),
         state.presets, state.activePresetId, state.inUsePreset, state.lorebooks, state.activeLorebookIds,
         state.characterWorldbookBindings, state.chatWorldbookBindings, state.userName, state.personas, state.activePersonaId, state.storyPersona, state.storyCharacter, state.storyWorldbooks, state.storyCharacterBinding,
         state.isGenerating, state.helperGenerationCount, state.mvuExtraAnalysisActive, state.lastAssembledPrompt, state.templateRenderRevision, !!state.streamingReasoning, state.nativeToolPreview,
@@ -94,7 +110,15 @@ function snapshot(): CompatSnapshot {
     const mvu = getEffectiveMvuSettings(state).settings;
     const books = getActiveLorebooks(state);
     if (books.length !== cachedBookSources.length || books.some((b, i) => b !== cachedBookSources[i])) {
-        cachedBooks = books.map(book => ({ ...book, rawData: undefined })); cachedBookSources = books;
+        const nextBooks = books.map((book, index) => {
+            const previous = cachedBooks[index];
+            if (cachedBookSources[index] === book) return previous;
+            const entries = book.entries.filter(isInitialVariableEntry);
+            if (previous?.name === book.name && entries.length === previous.entries.length && entries.every((entry, position) => entry.content === previous.entries[position].content && entry.comment === previous.entries[position].comment)) return previous;
+            return { name: book.name, entries: entries.map(({ comment, content }) => ({ comment, content })) };
+        });
+        if (nextBooks.length !== cachedBooks.length || nextBooks.some((book, index) => book !== cachedBooks[index])) cachedBooks = nextBooks;
+        cachedBookSources = books;
     }
     const variableState = scopedVariableStore.getState();
     const preset = getActivePreset(state);
@@ -115,6 +139,9 @@ function snapshot(): CompatSnapshot {
             .filter(depth => depth > 0))].sort((left, right) => left - right);
     }
     const renderDepth = helperRenderDepth(settings['helper.render_depth']);
+    const renderRequired = state.sessionKind !== 'free' && requiresMessageTemplates(false);
+    const templateDepthLimit = renderFeatures().depth_limit, renderDocument = renderBookFlags().document;
+    const floorsAt = timing ? performance.now() : 0;
     const messages = activeMessages.map(node => {
         const content = routeContent(node, state.chatMetadata);
         const routeCount = routesAt(state.messages, node.id).length;
@@ -128,15 +155,27 @@ function snapshot(): CompatSnapshot {
         const messageVariables = variableState.message[node.id];
         const dependencies = shouldPreformat
             ? [true, routeCount, variableState.global, variableState.preset[state.activePresetId], variableState.character[card.id], variableState.chat[state.activeChatId], messageVariables,
-                card, preset, globalRules, variableState.extension.EjsTemplate, books, state.userName, state.activeChatId, boundary, state.templateRenderRevision,
+                card, preset, globalRules, variableState.extension.EjsTemplate, renderRequired && (templateDepthLimit < 0 || depth <= templateDepthLimit), renderDocument && (templateDepthLimit < 0 || depth <= templateDepthLimit),
+                state.sessionKind, readMessageTemplate(node.id),
+                state.streamDisplayModes[card.id], state.userName, state.activeChatId, boundary, state.templateRenderRevision,
                 isIncompleteLive, isThinking, nativePreview, content]
             : [false, routeCount, messageVariables, content];
         const old = messageCache.get(node.id);
-        if (old?.node === node && old.dependencies.length === dependencies.length && old.dependencies.every((value, i) => value === dependencies[i])) return old.value;
-        const formatted = shouldPreformat ? formatMessageForDisplay(node) : undefined;
+        if (old?.node === node && (!old.bookDependency || old.bookDependency === books) && old.dependencies.length === dependencies.length && old.dependencies.every((value, i) => value === dependencies[i])) return old.value;
+        if (timing) timing.refreshed++;
+        let bookDependency: typeof books | undefined;
+        const formatted = shouldPreformat ? formatMessageForDisplay(node, () => { bookDependency = books; }) : undefined;
         const templatePending = shouldPreformat ? isMessageTemplatePending(node) : false;
         const streamPreview = shouldPreformat ? getMessageStreamPreview(node) : undefined;
-        const { branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, ...publicNode } = node;
+        if (streamPreview || templatePending) bookDependency = books;
+        const componentTargets = shouldPreformat && !streamPreview ? getMessageComponentTargets(node) : undefined;
+        const variables = readScopedVariables('message', { ...ctx, messageId: node.id });
+        if (old?.node === node && old.value.content === content && old.value.routeCount === routeCount && old.value.formatted === formatted && old.value.templatePending === templatePending && old.value.streamPreview === streamPreview && old.value.componentTargets === componentTargets && old.value.variables === variables) {
+            old.dependencies = dependencies;
+            old.bookDependency = bookDependency;
+            return old.value;
+        }
+        const { branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, luminaDirections, nativeAttachments, ...publicNode } = node;
         const value = {
             ...publicNode,
             content,
@@ -145,12 +184,13 @@ function snapshot(): CompatSnapshot {
             templatePending,
             streamPreview,
             streamStatus: streamPreview?.status,
-            componentTargets: shouldPreformat && !streamPreview ? getMessageComponentTargets(node) : undefined,
-            variables: readScopedVariables('message', { ...ctx, messageId: node.id }),
+            componentTargets,
+            variables,
         };
-        messageCache.set(node.id, { node, dependencies, value });
+        messageCache.set(node.id, { node, dependencies, bookDependency, value });
         return value;
     });
+    if (timing) { timing.floorsMs += performance.now() - floorsAt; timing.checked += messages.length; }
     const messageIds = new Set(messages.map(message => message.id));
     for (const key of messageCache.keys()) if (!messageIds.has(key)) messageCache.delete(key);
     const persona = getActivePersona(state);
@@ -158,17 +198,11 @@ function snapshot(): CompatSnapshot {
         personaSources = [state.personas, persona];
         cachedPersonas = persona ? [...state.personas.filter(item => item.avatar_id !== persona.avatar_id), persona] : state.personas;
     }
-    const leaves = new Set<string>();
-    if (state.chatMetadata?.baibai_book) for (const node of activeMessages) {
-        const extra = messageExtra(node, node.activeSwipeIndex, state.chatMetadata);
-        const leaf = baibaiLeaf(extra, node.activeSwipeIndex);
-        if (leaf) leaves.add(leaf.id);
-    }
     const route = compatibilityRouteAddress(state);
     return cachedSnapshot = {
         session: state.activeChatId, branchEpoch: state.branchEpoch, revision: ++revision, character: { id: card.id, name: card.name }, userName: state.userName,
         routeId: route.routeId, routeReplacing: replacing,
-        chatMetadata: pruneBaibaiSummaries(state.chatMetadata, leaves),
+        chatMetadata: routeMetadata(activeMessages, state.chatMetadata),
         generating: state.isGenerating || state.helperGenerationCount > 0, assembledMessages: state.lastAssembledPrompt?.messages ?? [],
         nativeMessageMenu: nativeMenu,
         modelSettings: { source: String(settings['api.chat_completion_source'] ?? 'openai'), model: String(settings['api.model'] ?? ''), stream: settings['api.stream'] !== false,
@@ -198,10 +232,11 @@ export function installWorkspaceCompatibility(): void {
     installed = true;
     installCompatibilityHost({
         session: () => workspaceStore.getState().activeChatId,
-        snapshot,
+        branchEpoch: () => workspaceStore.getState().branchEpoch ?? 0,
+        snapshot: workspaceCompatibilitySnapshot,
         scripts: () => getWorkspaceScripts(),
         diagnostic: item => setStatusBanner(`兼容运行${item.level === 'error' ? '错误' : '提示'} · ${item.name}：${item.message.slice(0, 500)}`, { kind: item.level === 'error' ? 'error' : 'info' }),
-        request: async (method, params) => {
+        request: async (method, params, signal) => {
             if (method === 'worldbook.scan') return (await import('./worldbook-scan')).scanCompatibilityWorldbooks(params);
             if (method === 'extension.memoryVector') {
                 const binding = params.action === 'status' ? undefined : captureBaibaiVectorContext();
@@ -211,7 +246,7 @@ export function installWorkspaceCompatibility(): void {
             if (method.startsWith('persona.')) return requestPersona(method.slice(8), params);
             if (method.startsWith('file.')) return requestFile(method.slice(5), params);
             if (method === 'extensions.manage') return requestExtension(params);
-            if (method.startsWith('worldbook.')) return requestWorldbook(method, params);
+            if (method.startsWith('worldbook.')) return requestWorldbook(method, params, signal);
             const ctx = context();
             switch (method) {
                 case 'extension.illustration.open': window.dispatchEvent(new CustomEvent('tipsy-extension-illustration', { detail: String(params.id) })); return;
@@ -302,7 +337,16 @@ export function installWorkspaceCompatibility(): void {
                 }
                 case 'runtime.refresh': await refreshMessageTemplates(); return;
                 case 'mvu.initialize': return commitMvuInitialization(params as Parameters<typeof commitMvuInitialization>[0]);
-                case 'mvu.message.commit': return commitMvuMessage(params.expected, params.result);
+                case 'mvu.message.commit': {
+                    const timing = params.sentTiming;
+                    if (!timing || !Number.isSafeInteger(timing.elapsedMs) || timing.elapsedMs < 0 || !Number.isSafeInteger(timing.bookCalls) || timing.bookCalls < 0) return commitMvuMessage(params.expected, params.result, signal);
+                    if (timing.elapsedMs >= 250) recordDiagnostic('生成', '故事预处理', '成功', { stage: '用户楼层 MVU 结算', elapsedMs: timing.elapsedMs, detail: `期间世界书读写请求 ${timing.bookCalls} 次` });
+                    const start = performance.now();
+                    await commitMvuMessage(params.expected, params.result, signal);
+                    const elapsedMs = Math.round(performance.now() - start);
+                    if (elapsedMs >= 250) recordDiagnostic('生成', '故事预处理', '成功', { stage: '用户楼层 MVU 结果提交', elapsedMs });
+                    return;
+                }
                 case 'mvu.message.analyze': {
                     const node = getActiveChatMessages().find(message => message.id === params.expected.id);
                     if (workspaceStore.getState().activeChatId !== params.expected.session || !node || node.activeSwipeIndex !== params.expected.swipe || node.content !== params.expected.content) throw new Error('额外解析所属消息已改变');

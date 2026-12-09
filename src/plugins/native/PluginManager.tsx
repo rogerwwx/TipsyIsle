@@ -8,6 +8,8 @@ import { hostApi } from '../../../packages/plugin-sdk/package-format.mjs';
 import type { Permission, SettingField, SettingValue, Settings } from '../../../packages/plugin-sdk/index.js';
 import { canRun, changeNativePluginAccess, changeNativePluginSettings, errorMessage, initializeNativePlugins, installPlugin, nativePluginStore, reviewPlugin, setNativePluginEnabled, uninstallNativePlugin, type InstalledPlugin, type InstallReview, type PluginDiagnostic } from './catalog';
 import { PluginConnections, PluginResourceAccess } from './PluginAccess';
+import { SettingHelpField } from './SettingHelpField';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
 import './native-plugins.css';
 
 const permissionLabels: Record<Permission, string> = {
@@ -32,6 +34,9 @@ const permissionLabels: Record<Permission, string> = {
     'models.use': '通过授权的连接发起独立模型任务',
     'network.request': '访问单独授权的网址',
     'media.manage': '读写插件的媒体文件',
+    'tdb.nativeHook': '调用宿主已安装的原生检索扩展',
+    'tdb.read': '查询插件自己的 TriviumDB 数据库',
+    'tdb.write': '修改和维护插件自己的 TriviumDB 数据库',
     'index.manage': '读写插件自己的文本和向量索引',
     'services.provide': '向其他插件提供服务',
     'services.call': '调用清单声明的插件服务',
@@ -45,21 +50,21 @@ function Permissions({ permissions, added, grants }: { permissions: Permission[]
     </li>)}</ul> : <p className="ttm-settings-note">没有申请权限。</p>;
 }
 
-function PluginSetting({ field, value, onChange }: { field: SettingField; value: SettingValue; onChange(value: SettingValue): void }) {
-    return <label className={`ttm-native-field${field.type === 'boolean' ? ' is-check' : ''}`}>
-        <span>{field.label}{field.description && <small>{field.description}</small>}</span>
-        {field.type === 'boolean' ? <input type="checkbox" checked={value === true} onChange={event => onChange(event.currentTarget.checked)} />
+function PluginSetting({ field, value, lumina, onChange }: { field: SettingField; value: SettingValue; lumina: boolean; onChange(value: SettingValue): void }) {
+    const control = field.type === 'boolean' ? <input type="checkbox" checked={value === true} onChange={event => onChange(event.currentTarget.checked)} />
             : field.type === 'select' ? <select className="ttm-select-input" value={String(value)} onChange={event => onChange(event.currentTarget.value)}>{field.options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+            : lumina && field.id === 'art_direction' && field.type === 'text' ? <textarea className="ttm-native-input ttm-textarea" rows={3} maxLength={2000} value={String(value)} onChange={event => onChange(event.currentTarget.value)} />
             : <input className="ttm-native-input" type={field.type} min={field.min} max={field.max} step={field.type === 'number' ? 'any' : undefined} maxLength={2000} value={String(value)}
-                onChange={event => onChange(field.type === 'number' && event.currentTarget.value !== '' ? event.currentTarget.valueAsNumber : event.currentTarget.value)} />}
-    </label>;
+                onChange={event => onChange(field.type === 'number' && event.currentTarget.value !== '' ? event.currentTarget.valueAsNumber : event.currentTarget.value)} />;
+    if (lumina) return <SettingHelpField label={field.label} description={field.description} check={field.type === 'boolean'}>{control}</SettingHelpField>;
+    return <label className={`ttm-native-field${field.type === 'boolean' ? ' is-check' : ''}`}><span>{field.label}{field.description && <small>{field.description}</small>}</span>{control}</label>;
 }
 
 function PluginSettings({ plugin, disabled, onSave }: { plugin: InstalledPlugin; disabled: boolean; onSave(values: Settings): void }) {
     const [values, setValues] = useState<Settings>(plugin.settings);
     const edited = Object.keys(values).some(id => values[id] !== plugin.settings[id]);
     return <div className="ttm-native-plugin-settings">
-        {plugin.manifest.settings?.map(field => <PluginSetting key={field.id} field={field} value={values[field.id]} onChange={value => setValues(current => ({ ...current, [field.id]: value }))} />)}
+        {plugin.manifest.settings?.map(field => <PluginSetting key={field.id} field={field} value={values[field.id]} lumina={plugin.manifest.id === LUMINA_PLUGIN_ID} onChange={value => setValues(current => ({ ...current, [field.id]: value }))} />)}
         {edited && <div className="ttm-native-actions"><button type="button" className="ttm-btn-secondary" disabled={disabled} onClick={() => setValues(plugin.settings)}>放弃修改</button>
             <button type="button" className="ttm-btn-primary" disabled={disabled} onClick={() => onSave(values)}>保存插件设置</button></div>}
     </div>;

@@ -32,7 +32,7 @@ export async function makeStorySave(chat: ArchivedChat, character: NormalizedCha
     return { blob: new Blob([bytes], { type: 'application/zip' }), name: `${(character.name || '故事').replace(/[\\/:*?"<>|]/g, '-').slice(0, 80)}-${new Date().toISOString().slice(0, 10)}${storySaveExtension}` };
 }
 
-export function storySaveExcerpt(chat: Pick<ArchivedChat, 'messages' | 'activeLeafId' | 'continuation'>) {
+export function storySaveExcerpt(chat: Pick<ArchivedChat, 'messages' | 'activeLeafId'> & { continuation?: Pick<Continuation, 'chatMetadata'> }) {
     return branchExcerpt(activePath(chat.messages, chat.activeLeafId).filter(node => !hostMessageHidden(node, chat.continuation?.chatMetadata)).at(-1)?.content ?? '', 180);
 }
 

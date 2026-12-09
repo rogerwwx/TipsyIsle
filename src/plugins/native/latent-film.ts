@@ -52,7 +52,7 @@ function upsertLatentEntry(
     entryRecords.set(key, record);
     const removeIfCurrent = () => {
         const current = entryRecords.get(key);
-        if (!current || current.seq !== seq) return;
+        if (current !== record || current.seq !== seq) return;
         if (current.timer) clearTimeout(current.timer);
         entryRecords.delete(key);
         latentFilm.setState((state) => {
@@ -63,11 +63,20 @@ function upsertLatentEntry(
     void completion.then(
         () => {
             const current = entryRecords.get(key);
-            if (!current || current.seq !== seq) return;
+            if (current !== record || current.seq !== seq) return;
             current.timer = setTimeout(removeIfCurrent, POST_REPLY_LATENT_TTL_MS);
         },
         removeIfCurrent,
     );
+}
+
+export function removeLatentSlot(message: string, swipe: string, owner: string, digest: string, slotId: string) {
+    const entry = latentFilm.getState().items.find(old => old.message === message && old.swipe === swipe && old.owner === owner && old.digest === digest && old.item.slotId === slotId);
+    if (!entry) return;
+    const key = entryKey(entry);
+    clearTimeout(entryRecords.get(key)?.timer);
+    entryRecords.delete(key);
+    latentFilm.setState({ items: latentFilm.getState().items.filter(old => old !== entry) });
 }
 
 export function clearLatentForGeneration(

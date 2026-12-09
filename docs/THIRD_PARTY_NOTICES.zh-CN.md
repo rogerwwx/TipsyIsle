@@ -31,6 +31,7 @@ Vue 3.5.21 的官方 `vue.global.prod.js` 完整浏览器构建用于作者 ifra
 | `seedrandom` 3.0.5，David Bau | 可重复的 pick 宏 | `public/licenses/seedrandom.txt`，保留 `seedrandom.js` 首部 MIT 许可 |
 | cyrb53，bryc，2018 | `src/pipeline/content-hash.ts` 中的字符串哈希算法 | `public/licenses/cyrb53.txt`，保留参考文件的公共领域声明；不将原宿主条目结构视为已完整复制 |
 | QuickJS 与 quickjs-emscripten 0.32.0 | 原生插件沙箱 | `public/licenses/quickjs-emscripten.txt` |
+| TriviumDB 0.9.4 | Windows 原生插件的嵌入式 BM25 全文索引 | `public/licenses/triviumdb.txt`（Apache-2.0 与上游 NOTICE） |
 | Ajv 8.17.1 与 semver 7.7.3 | 校验插件清单和 API 版本 | `public/licenses/ajv*.txt`、`public/licenses/semver.txt` |
 | Cropper.js 1.6.2，Chen Fengyuan | 兼容层的图片裁剪弹窗按需加载 | `public/licenses/cropperjs.txt`（MIT） |
 

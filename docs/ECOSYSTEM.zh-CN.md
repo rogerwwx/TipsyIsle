@@ -26,7 +26,7 @@
 
 - **[剧情手记](../examples/plugins/story-journal)**：在回复保存后为当前路线记录手记，也允许手写补充；可将最近的手记作为续写前情，并支持消费视觉服务呈现图文编年史。它展示了事件订阅、路线存储、设置、跨插件服务与生成内容贡献。
 - **[行动选项](../examples/plugins/action-options)**：提取角色回复中的行动选项，玩家点选后写入输入草稿；发送由玩家决定。它展示了消息命令、回复存储与输入框交互。
-- **[浮光](../examples/plugins/lumina-director/README.md)**：无感沉浸式叙事视觉导演插件，支持零配置角色视觉建档、分支连续性场记、高置信度流式抢跑显影、四大生图协议与随滚视差舞台。它展示了 SDK 1.2.0 后台作业、多模态生图、原位媒体槽与跨插件服务提供。
+- **浮光（独立签名插件）**：叙事视觉导演，支持角色视觉建档、分支连续性场记、流式显影、多种生图协议与随滚舞台，基于 SDK 1.2.0。
 
 在仓库根目录安装依赖后，可以先查看打包命令：
 
@@ -53,6 +53,23 @@ node packages/plugin-sdk/cli.mjs --help
 | `services` | 声明带版本的服务，调用其他插件公开的方法。 | 让多个插件组合成更完整的玩法。 |
 
 这里列举的创作方向是接口可以支持的用途，并不代表已经存在对应的成品插件。
+
+### Windows 嵌入式全文索引
+
+Windows 插件可以通过 `api.tdb` 使用嵌入式数据库，包括原生 TQL、图、向量、文档、事务和快照。接口约定和可安装示例见[TriviumDB 接入说明](TRIVIUMDB.md)。
+
+原生插件可在清单中为指定集合选择 TriviumDB 的 BM25 全文检索。该后端随 Windows 客户端运行，直接读写应用数据目录下的本机数据库。声明示例见[剧情记忆插件](../examples/plugins/trivium-memory/manifest.json)。
+
+```json
+{
+  "permissions": ["index.manage"],
+  "indexes": [{ "collection": "memory", "backend": "triviumdb-bm25" }]
+}
+```
+
+启用前检查 `(await api.host.capabilities()).features.includes('index.triviumdb-bm25')`。使用 `index.put/remove/search` 访问集合，`beforeScan` 和 `afterScan` 可以执行只读文本查询。声明的集合在缺少后端时返回 `UNAVAILABLE`，传入向量时返回 `INVALID_ARGUMENT`。省略声明的集合沿用默认索引。变更已有集合的后端后，插件应从源数据重新建立该集合。
+
+每个插件 ID 和发布者签名身份合计最多存放 5,000 条原生全文文档。索引保存在设备上。示例在收到存档变更通知时重建当前路线最近 128 条已结算消息的工作集，以摘要或前 2,400 个字符建立索引。生成前重新核对命中消息的会话、候选版本和可见性，最多注入三段回忆。
 
 ## 为长剧情与多分支设计
 

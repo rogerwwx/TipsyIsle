@@ -148,10 +148,10 @@ test('compat memory and render-depth invariants hold across host, runtime-client
     // 1. workspace-host only preformats messages inside render depth / streaming, and excludes chat/global vars for out-of-depth floors.
     assert.match(workspaceHost, /const shouldPreformat = preloadsMessageHtml\(node\.floor, activeMessages\.length, renderDepth\)/);
     assert.match(workspaceHost, /: \[false, routeCount, messageVariables, content\]/);
-    assert.match(workspaceHost, /const formatted = shouldPreformat \? formatMessageForDisplay\(node\) : undefined/);
+    assert.match(workspaceHost, /const formatted = shouldPreformat \? formatMessageForDisplay\(node\b/);
 
     // 2. runtime-client separates variable sync from full message resend and slims inactive avatars.
-    assert.match(runtimeClient, /function deltaSnapshot\(forceVariables = false, forceMessageSync = false\)/);
+    assert.match(runtimeClient, /function deltaSnapshot\(forceVariables = false, next = host!\.snapshot\(\), forceMessageSync = false\)/);
     assert.match(runtimeClient, /messages:\s*next\.messages\.filter\(message => forceMessageSync \|\| !previousMessages\.has\(message\)\)/);
     assert.match(runtimeClient, /slimCharactersForCompat\(/);
     assert.match(runtimeClient, /slimPersonasForCompat\(/);

@@ -1,8 +1,8 @@
 import _ from 'lodash';
 import JSON5 from 'json5';
 import { parse as parseYaml } from 'yaml';
-import { findUpdateMarkupBlocks, scanUpdateMarkup } from './mvu-markup';
-import { applyMvuPatches, mvuPointerParts, readMvuPatchBlocks, type MvuPatch } from './mvu-patch';
+import { findUpdateMarkupBlocks, mvuUpdateStart, scanUpdateMarkup } from './mvu-markup';
+import { applyMvuPatches, mvuPatchFormatError, mvuPointerParts, readMvuPatchBlocks, type MvuPatch } from './mvu-patch';
 import { normalizeMvuNode, normalizeMvuVariables, reconcileMvuVariables, type MvuDataSchema } from './mvu-data';
 import { assertMvuKey, mvuJsonValue, parseMvuCommandValue } from './mvu-values';
 
@@ -106,10 +106,12 @@ function patchCommand(patch: MvuPatch): MvuCommand {
 
 export function readMvuCommands(text: string): MvuCommandPlan {
     if (typeof text !== 'string' || text.length > 4 * 1024 * 1024) throw new Error('MVU 消息必须是字符串且不超过 4 MiB');
+    text = text.slice(mvuUpdateStart(text));
     const patches: MvuCommandPlan['patches'] = new WeakMap();
     const ordered: Array<{ index: number; command: MvuCommand }> = [];
     for (const block of readMvuPatchBlocks(text)) for (const patch of block.patches) {
-        const command = patchCommand(patch);
+        let command: MvuCommand;
+        try { command = patchCommand(patch); } catch (error) { throw mvuPatchFormatError(error); }
         patches.set(command, { patch, type: command.type, args: structuredClone(command.args) });
         ordered.push({ index: block.start, command });
     }
@@ -322,7 +324,7 @@ export async function applyMvuCommands(variables: Record<string, any>, plan: Mvu
             } else change = await applyLegacy(variables, command, !!source || command.reason === 'json_patch');
         } catch (error) {
             // Strict patch failures invalidate the whole settlement. Legacy MVU records and skips invalid commands.
-            if (source) throw error;
+            if (source) throw mvuPatchFormatError(error);
             hooks.warning(command, error); continue;
         }
         if (change.skip) continue;
@@ -367,14 +369,14 @@ export function formatMvuMessageContent(content: string, hasMvuData: boolean): s
 
 /** Script-free sessions use the same interpreter and schema metadata rules. */
 export async function settleMvuWithoutScripts(before: Record<string, any>, text: string,
-    warning: (command: MvuCommand, error: unknown) => void): Promise<Record<string, any>> {
+    warning: (command: MvuCommand, error: unknown) => void, reportFormatError = false): Promise<Record<string, any>> {
     const next = structuredClone(normalizeMvuVariables(before).variables);
     const hadMvuData = Object.hasOwn(before, 'stat_data');
     let plan: MvuCommandPlan;
     try {
         plan = readMvuCommands(text);
     } catch (error) {
-        if (!hadMvuData) return next;
+        if (!hadMvuData && !reportFormatError) return next;
         throw error;
     }
     if (!plan.commands.length) return next;

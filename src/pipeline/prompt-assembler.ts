@@ -540,8 +540,9 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             break;
         }
         historyTokens += message.tokens;
-        pickedHistory.unshift(message);
+        pickedHistory.push(message);
     }
+    pickedHistory.reverse();
 
     // Anchor every injection to the original history boundaries; earlier insertions
     // must not shift another entry's depth or reverse equal-depth preset order.

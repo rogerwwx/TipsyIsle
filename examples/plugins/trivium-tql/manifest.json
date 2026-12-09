@@ -1,0 +1,15 @@
+{
+  "$schema": "../../../packages/plugin-sdk/manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "dev.triviumdb.tql",
+  "name": "TriviumDB 查询台",
+  "publisher": "TriviumDB",
+  "description": "在插件自己的嵌入式数据库中执行 TQL，查看查询结果或写入影响行数。",
+  "version": "0.1.0",
+  "hostApi": "^1.2.0",
+  "storageVersion": 1,
+  "entrypoints": { "main": "main.js" },
+  "permissions": ["ui.panel", "tdb.read", "tdb.write"],
+  "databases": [{ "name": "sandbox", "dimension": 2, "dtype": "f32" }],
+  "commands": [{ "id": "query", "label": "TriviumDB 查询台", "location": "workspace" }]
+}

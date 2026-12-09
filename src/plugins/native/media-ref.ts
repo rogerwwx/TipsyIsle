@@ -1,14 +1,18 @@
 import type { MediaRef, Permission, StoryParticipant } from '../../../packages/plugin-sdk/index.js';
+import { hasBareExposure, resolveContentMode, type ContentMode } from '../../../packages/plugin-sdk/lumina-content';
 import { compatibilityOrigin, platformFetch } from '../../core/native-runtime';
 import { detectRuntimeFlavor } from '../../core/platform-bridge';
 import { readStoryGallery } from '../../core/story-gallery';
 import { getActiveCharacter, getActivePersona, getAvailableWorldbooks, getCharacterWorldbooks } from '../../store/workspace-store';
 import { themeEngineStore } from '../../theme/theme-engine';
+import type { UserPersona } from '../../types';
 import { readLimited } from './bytes';
 import { getCardVisualIndex } from './card-visual-index';
+import { pluginById } from './catalog';
 import { httpEndpoint } from './connections';
 import { PluginApiError } from './errors';
-import { loadMedia, mediaLimit } from './media';
+import { loadMedia, mediaIdentity, mediaLimit } from './media';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
 import { liveStory } from './story-port';
 
 const PRIVATE_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
@@ -49,9 +53,9 @@ function cacheRemoteAsset(key: string, blob: Blob) {
     remoteAssetCacheBytes += blob.size;
 }
 
-export function participants(): StoryParticipant[] {
+export function participants(personaSnapshot?: { profile?: UserPersona }): StoryParticipant[] {
     const card = getActiveCharacter();
-    const persona = getActivePersona();
+    const persona = personaSnapshot ? personaSnapshot.profile : getActivePersona();
     const route = liveStory().route;
     return [
         {
@@ -67,13 +71,13 @@ export function participants(): StoryParticipant[] {
                 id: persona.avatar_id,
                 name: persona.name,
                 description: String(persona.description ?? '').slice(0, 8000),
-                avatar: persona.image && route ? { source: 'persona.avatar' as const, route } : null,
+                avatar: !personaSnapshot && persona.image && route ? { source: 'persona.avatar' as const, route } : null,
             }]
             : []),
     ];
 }
 
-export async function visualSources() {
+export async function visualSources(nsfwMode: ContentMode = 'sfw') {
     const card = getActiveCharacter();
     const bound = getCharacterWorldbooks(card);
     const names = new Set([bound.primary, ...bound.additional]);
@@ -83,7 +87,7 @@ export async function visualSources() {
         card.embeddedLorebook,
         ...getAvailableWorldbooks().filter((book) => names.has(book.name)),
     ];
-    const index = getCardVisualIndex(card, books, gallery);
+    const index = getCardVisualIndex(card, books, gallery, nsfwMode);
     return {
         characterId: card.id,
         layoutMode: themeEngineStore.getState().layoutMode,
@@ -111,6 +115,8 @@ export async function resolveReference(
     }
     const card = getActiveCharacter();
     const route = liveStory().route;
+    const plugin = pluginById(LUMINA_PLUGIN_ID);
+    const nsfwMode = resolveContentMode(plugin && owner === mediaIdentity(plugin) && plugin.settings.nsfw_mode);
     if (
         ('characterId' in ref && ref.characterId !== card.id) ||
         (ref.source === 'persona.avatar' && (ref.route.chatId !== route?.chatId || ref.route.routeId !== route.routeId))
@@ -126,7 +132,7 @@ export async function resolveReference(
             card.embeddedLorebook,
             ...getAvailableWorldbooks().filter((book) => names.has(book.name)),
         ];
-        const index = getCardVisualIndex(card, books, gallery);
+        const index = getCardVisualIndex(card, books, gallery, nsfwMode);
         const asset = index.assetsById.get(ref.assetId);
         if (!asset) throw new Error('角色卡参考图不存在');
 
@@ -188,6 +194,7 @@ export async function resolveReference(
     }
     if (ref.source === 'story.gallery') {
         const info = await readStoryGallery(card.id);
+        if (nsfwMode === 'suggestive' && hasBareExposure(ref.path.replace(/[_/]+/g, ' '))) throw new Error('参考图不符合当前插图尺度');
         if (!info?.files.includes(ref.path) || ref.path.split(/[\\/]/).some((part) => !part || part === '..' || part === '.')) {
             throw new Error('图库图片不存在');
         }

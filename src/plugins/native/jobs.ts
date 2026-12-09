@@ -21,6 +21,7 @@ interface Job {
 }
 
 const COMPLETED_TTL_MS = 90_000;
+export const backgroundJobConcurrency = 2;
 const jobs = new Map<string, Job>();
 const completed = new Map<string, { id: string; until: number }>();
 const queue: Job[] = [];
@@ -33,7 +34,7 @@ function pruneCompleted(now = Date.now()) {
 }
 
 function drain() {
-    while (running < 2 && queue.length) {
+    while (running < backgroundJobConcurrency && queue.length) {
         const job = queue.shift()!;
         running++;
         void job.run().catch(() => {}).finally(() => {

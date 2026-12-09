@@ -4,6 +4,7 @@ import { backgroundDb, requestResult, transactionDone, type StoredMedia } from '
 import { cursorSchema, idSchema, limitSchema, missing, page, sliceInt } from './edits';
 import { PluginApiError } from './errors';
 import { fromBase64, toBase64 } from './bytes';
+import type { ImagePromptReceipt } from './image-protocol';
 
 export const mediaLimit = 20 * 1024 * 1024;
 const totalLimit = 1024 * 1024 * 1024, maxItems = 2048;
@@ -18,7 +19,14 @@ export async function transcodeToWebP(blob:Blob, quality=.90) {
 const contentType = (mime: string) => mime.split(';')[0]?.trim().toLowerCase() || 'application/octet-stream';
 const project = ({ id, mime, size, name }: StoredMedia): MediaHandle => ({ id, mime, size, name });
 export function mediaIdentity(plugin: { manifest: { id: string }; fingerprint: string }) { return `${plugin.manifest.id}:${plugin.fingerprint}`; }
-export async function saveMedia(owner: string, name: string, blob: Blob, signal?: AbortSignal) {
+const promptKey = (id: string) => ['image-prompt', id];
+export function deleteMediaRecords(tx: IDBTransaction, id: string) {
+    tx.objectStore('media').delete(id);
+    const blobs = tx.objectStore('blobs');
+    blobs.delete(id);
+    blobs.delete(promptKey(id));
+}
+export async function saveMedia(owner: string, name: string, blob: Blob, signal?: AbortSignal, promptReceipt?: ImagePromptReceipt) {
     if (!blob.size || blob.size > mediaLimit) throw new PluginApiError('QUOTA_EXCEEDED', '媒体文件必须小于 20 MiB');
     const db = await backgroundDb(); signal?.throwIfAborted();
     const tx = db.transaction(['media', 'blobs'], 'readwrite'), done = transactionDone(tx);
@@ -29,9 +37,18 @@ export async function saveMedia(owner: string, name: string, blob: Blob, signal?
     }
     signal?.throwIfAborted();
     const item: StoredMedia = { id: crypto.randomUUID(), owner, name: name.slice(0, 160), size: blob.size, mime: contentType(blob.type), readers: [] };
-    store.add(item); tx.objectStore('blobs').add(blob, item.id);
+    store.add(item);
+    const blobs = tx.objectStore('blobs');
+    blobs.add(blob, item.id);
+    if (promptReceipt) blobs.add(promptReceipt, promptKey(item.id));
     await done;
     return project(item);
+}
+export async function loadImagePrompt(owner: string, id: string): Promise<ImagePromptReceipt | undefined> {
+    const db = await backgroundDb(), tx = db.transaction(['media', 'blobs']);
+    const item = await requestResult<StoredMedia | undefined>(tx.objectStore('media').get(id));
+    if (item?.owner !== owner) return undefined;
+    return requestResult<ImagePromptReceipt | undefined>(tx.objectStore('blobs').get(promptKey(id)));
 }
 export async function loadMedia(owner: string, id: string) {
     const db = await backgroundDb(), tx = db.transaction(['media', 'blobs']);
@@ -65,7 +82,7 @@ export async function mediaRpc(owner: string, method: string, args: unknown, sig
         const id = idSchema.parse(args), tx = db.transaction(['media', 'blobs'], 'readwrite'), done = transactionDone(tx);
         const store = tx.objectStore('media'), row: StoredMedia | undefined = await requestResult(store.get(id));
         if (!row || row.owner !== owner) { await done; throw missing('所属媒体'); }
-        store.delete(id); tx.objectStore('blobs').delete(id); await done; return;
+        deleteMediaRecords(tx, id); await done; return;
     }
     const { cursor, limit } = z.strictObject({ cursor: cursorSchema, limit: limitSchema }).parse(args);
     const rows: StoredMedia[] = await requestResult(db.transaction('media').objectStore('media').index('owner').getAll(owner));

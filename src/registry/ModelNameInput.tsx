@@ -37,7 +37,7 @@ export function ModelNameInput({ fieldId, inputId, value, settings, connection, 
         setBusy(true); setFeedback(''); setFailed(false); setQuery('');
         try {
             const targetConnection = resolveConnection();
-            const result = await fetchModelCatalog(targetConnection, request.signal);
+            const result = await fetchModelCatalog(targetConnection, request.signal, true);
             if (request.signal.aborted) return;
             setModels(result); setCached(true);
             if (result.length) setManualMode(false);

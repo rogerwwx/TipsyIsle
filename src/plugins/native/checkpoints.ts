@@ -1,15 +1,18 @@
 import type { ReplySaved } from '../../../packages/plugin-sdk/index.js';
 import { PluginApiError } from './errors';
-const IGNORED_CHECKPOINT_BLOCK = /<(think|thinking|reasoning|draft|cot|thought|analysis|scratchpad|reflection|logic_check|dice_calculation|review|plan|planning|script|style|details|pre|html|div|section|aside|table|svg|iframe|UpdateVariable|UpdateVariableVariable|jsonpatch|scene_time|scene_cover|status|status_bar|statusplaceholderimpl|summary|action|suggested_questions|nsfw_illust|dream_after_format)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
+const IGNORED_CHECKPOINT_BLOCK = /<(think|thinking|reasoning|draft|cot|thought|analysis|scratchpad|reflection|logic_check|dice_calculation|review|plan|planning|script|style|details|pre|html|div|section|aside|table|svg|iframe|UpdateVariable|UpdateVariableVariable|jsonpatch|scene_time|scene_cover|status|status_bar|statusplaceholderimpl|summary|action|suggested_questions|nsfw_illust|dream_after_format)\b[^>]*>[\s\S]*?(?:<\/\1~?\s*>|$)/gi;
+const CLOSED_NSFW_BLOCK = /^<nsfw_illust\b[^>]*>([\s\S]*)<\/nsfw_illust~?\s*>$/i;
 const TRANSPARENT_PROSE_WRAPPER = /<\/?(?:now_plot|dream_plot|dream_body|story|content|text|plot|narrative|maintext|main_text|response|message|body|prose|chapter|scene|main|output|[a-z][a-z0-9]*_[a-z0-9_]+)\b[^>]*>/gi;
 
-export function closedParagraphs(source: string, maxParagraphs = 4) {
+export function closedParagraphs(source: string, maxParagraphs = 4, nsfwMode = false) {
     const prose = source
         .replace(/<!doctype\s+html\b[\s\S]*?(?:<\/html\s*>|$)/gi, '')
         .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
         .replace(/```[\s\S]*?(?:```|$)/g, '')
         .replace(/<pic\b(?![^>]*\bprompt\s*=)[^>]*>[\s\S]{0,160}?(?:<\/pic\s*>|$)/gi, '')
-        .replace(IGNORED_CHECKPOINT_BLOCK, '')
+        .replace(IGNORED_CHECKPOINT_BLOCK, (block, name: string) => nsfwMode && name.toLowerCase() === 'nsfw_illust'
+            ? (CLOSED_NSFW_BLOCK.exec(block)?.[1] ?? '').replace(IGNORED_CHECKPOINT_BLOCK, '')
+            : '')
         .replace(TRANSPARENT_PROSE_WRAPPER, '');
     const stable: string[] = [];
     const stack: string[] = [];

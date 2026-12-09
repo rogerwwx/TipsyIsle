@@ -4,6 +4,7 @@ import { standardMacro, type StandardMacroContext } from './standard-macros';
 import { messageCodeBlocks } from './message-code-blocks';
 
 export interface MacroContext extends StandardMacroContext {
+    onRenderMacro?: () => void;
     userName: string;
     charName: string;
     lastMessage?: string;
@@ -130,6 +131,8 @@ export function evaluateMacros(rawText: string, ctx: MacroContext): string {
     if (!rawText) return '';
     rawText = rawText.replace(/(?:\r?\n)*\{\{trim\}\}(?:\r?\n)*/gi, '').replace(/<(?:USER|BOT|CHAR|CHARIFNOTGROUP|GROUP)>/gi,
         token => token.toUpperCase() === '<USER>' ? ctx.userName : ctx.charName);
+    if (!rawText.includes('{{')) return rawText;
+    ctx.onRenderMacro?.();
     const variables = ctx.variables ?? {};
     const globals = ctx.globalVariables ?? {};
     let budget = 20000;

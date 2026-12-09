@@ -12,7 +12,7 @@ export const transactionDone = (transaction: IDBTransaction) => new Promise<void
 });
 export function backgroundDb() {
     return opening ??= (() => {
-        const request = indexedDB.open('tipsy-plugin-background', 2);
+        const request = indexedDB.open('tipsy-plugin-background', 3);
         request.onupgradeneeded = event => {
             const db = request.result;
             if (event.oldVersion < 1) {
@@ -20,9 +20,12 @@ export function backgroundDb() {
                 db.createObjectStore('blobs');
                 db.createObjectStore('index', { keyPath: ['owner', 'collection', 'id'] });
             }
-            db.createObjectStore('memory-vectors', { keyPath: ['collection', 'id'] });
-            db.createObjectStore('memory-payloads', { keyPath: ['collection', 'id'] });
-            db.createObjectStore('memory-snapshots');
+            if (event.oldVersion < 2) {
+                db.createObjectStore('memory-vectors', { keyPath: ['collection', 'id'] });
+                db.createObjectStore('memory-payloads', { keyPath: ['collection', 'id'] });
+                db.createObjectStore('memory-snapshots');
+            }
+            if (event.oldVersion < 3) db.createObjectStore('lumina-reference-floors');
         };
         return requestResult(request).then(db => { db.onversionchange = () => { db.close(); opening = undefined; }; return db; })
             .catch(error => { opening = undefined; throw error; });

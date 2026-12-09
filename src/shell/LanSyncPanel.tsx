@@ -39,7 +39,7 @@ export function LanSyncPanel() {
             <div className="ttm-lan-actions">
                 {!!reviews && <button type="button" className="ttm-btn-secondary" onClick={() => lanSyncStore.setState({ reviewPrompt: true })}>查看世界书差异</button>}
                 <button type="button" className="ttm-btn-primary" disabled={disabled} onClick={() => void run(state?.enabled ? stopHosting : startHosting)}>{state?.enabled ? '暂停互通' : '开启互通并发现设备'}</button>
-                {peer && <button type="button" className="ttm-btn-secondary" disabled={disabled || !state?.enabled} onClick={() => void run(syncNow)}>立即同步</button>}
+                {peer && <button type="button" className="ttm-btn-secondary" disabled={disabled || !state?.enabled} onClick={() => void run(() => syncNow(true))}>立即同步</button>}
             </div>
         </SettingsSection>
         {peer ? <SettingsSection title="已配对设备" description="配对关系保存在两端。重新打开应用或网络地址改变后，发现同一设备即可自动连接。">

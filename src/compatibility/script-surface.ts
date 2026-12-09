@@ -1,5 +1,9 @@
 import { installFloatingGestures } from './floating-gestures';
 
+export function usesLocalScriptDocument(source: string): boolean {
+    return source.includes('function initializeMobilePhone(') && source.includes('mobile-phone-styles') && source.includes('document.head.appendChild(link)');
+}
+
 /** Moving a live script iframe to an overlay must not restart its document or pointer gesture. */
 export function preserveScriptFrameMoves(win: Window & typeof globalThis): void {
     type MoveTarget = Element & { moveBefore?: (node: Node, before: Node | null) => void };

@@ -26,6 +26,7 @@ interface ConversationReadingProps {
     hasWallpaper: boolean;
     illustrationAnchor: RefObject<HTMLDivElement>;
     compatibilityView: boolean;
+    readingActive: boolean;
     extensionPanel: boolean;
     closeExtensionPanel: () => void;
     onReadingActivity: ReturnType<typeof useReadingMode>['onReadingActivity'];
@@ -37,7 +38,7 @@ interface ConversationReadingProps {
 export function ConversationReading({
     state, activeMessages, activeCharacter, activePreset, activeLorebooks, isFree, hasStory,
     hasChat, canPlay, workspaceReady, needsConnection, onOpenConnection, layoutMode, hasWallpaper,
-    illustrationAnchor, compatibilityView, extensionPanel, closeExtensionPanel, onReadingActivity, onIllustrateMessage, runSlashCommand,
+    illustrationAnchor, compatibilityView, readingActive, extensionPanel, closeExtensionPanel, onReadingActivity, onIllustrateMessage, runSlashCommand,
     requestGenerate,
 }: ConversationReadingProps) {
     const [replyPosition, setReplyPosition] = useState<{ id?: string; mode: ReplyJumpMode }>({ mode: 'none' });
@@ -107,13 +108,14 @@ export function ConversationReading({
     return (
         <>
             <div ref={illustrationAnchor} className={`ttm-reading-viewport${hasWallpaper && hasStory ? ' ttm-skin-story-surface' : ''}`} data-ti-protected={hasStory ? '' : undefined}>
-            {workspaceReady && hasStory && <CompatibilityChat key={state.activeCharacterId} session={state.activeChatId} revision={state} visible={compatibilityView} extensionPanel={extensionPanel} closeExtensionPanel={closeExtensionPanel}
+            {workspaceReady && hasStory && <CompatibilityChat key={state.activeCharacterId} session={state.activeChatId} revision={state} visible={compatibilityView} readingActive={readingActive} extensionPanel={extensionPanel} closeExtensionPanel={closeExtensionPanel}
                 replyId={replyId} jumpRequest={jumpRequest} jumpMode={jumpMode} onReadingActivity={handleReadingActivity} onReplyPosition={reportReplyPosition} />}
             {isFree && !activeMessages.length && <section className="ttm-start-page" aria-label={freeChatName}>
                 <h2>想聊点什么？</h2>
                 {needsConnection && <button type="button" className="ttm-btn-secondary" onClick={onOpenConnection}>连接模型</button>}
             </section>}
             {hasChat && canPlay && (isFree ? activeMessages.length > 0 : !compatibilityView) && <VirtualChatStream
+                readingActive={readingActive}
                 key={state.activeChatId}
                 freeChat={isFree}
                 messages={activeMessages}

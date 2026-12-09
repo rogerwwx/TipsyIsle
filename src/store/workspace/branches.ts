@@ -1,6 +1,7 @@
 import { updateChatArchive, type ArchivedChat } from '../chat-archives';
 import { batchReactiveUpdates } from '../reactive-store';
 import _ from 'lodash';
+import { original } from 'immer';
 import { getSchemaValues, schemaRegistryStore } from '../../registry/schema-registry';
 import { scopedVariableStore, getScopedVariables, readScopedVariables, replaceScopedVariables } from '../scoped-variable-store';
 import { activePath, removeStoryBranch, swipeId, routeKey, storyRoutes, withSwipe } from '../chat-tree';
@@ -41,10 +42,12 @@ export function captureMessageSnapshot(id: string): void {
         : node.extra?.templateState ?? { injections: [], activations: [] };
     const checkpoint = current && node.floor > 0 ? readBranchState(state, node) : undefined;
     workspaceStore.setState(draft => {
-        const target = draft.messages.find(message => message.id === id)!;
+        const messages = original(draft)!.messages;
+        const index = messages.findIndex(message => message.id === id);
+        const target = { ...messages[index] };
         target.swipeIds ??= target.swipes.map((_, index) => swipeId(target, index));
-        if (checkpoint) (target.branchStates ??= {})[swipeId(target)] = checkpoint;
-        if (current && node.floor === 0 && state.nativePluginRoute) (target.nativePluginOpeningRoutes ??= {})[swipeId(target)] = state.nativePluginRoute;
+        if (checkpoint) target.branchStates = { ...target.branchStates, [swipeId(target)]: checkpoint };
+        if (current && node.floor === 0 && state.nativePluginRoute) target.nativePluginOpeningRoutes = { ...target.nativePluginOpeningRoutes, [swipeId(target)]: state.nativePluginRoute };
         target.extra = { ...target.extra, chatVariables, timedStates, templateState,
             ...(current && node.floor === 0 && (state.chatMetadata || target.extra?.swipeHostMetadata) ? {
                 swipeHostMetadata: { ...(target.extra?.swipeHostMetadata as object ?? {}), [target.activeSwipeIndex]: state.chatMetadata },
@@ -53,6 +56,7 @@ export function captureMessageSnapshot(id: string): void {
             swipeChatVariables: { ...(target.extra?.swipeChatVariables as object ?? {}), [target.activeSwipeIndex]: chatVariables },
             swipeTimedStates: { ...(target.extra?.swipeTimedStates as object ?? {}), [target.activeSwipeIndex]: timedStates },
             swipeTemplateStates: { ...(target.extra?.swipeTemplateStates as object ?? {}), [target.activeSwipeIndex]: templateState } };
+        const updated = messages.slice(); updated[index] = target; draft.messages = updated;
     });
 }
 
@@ -158,10 +162,14 @@ export function sealBranchPoint(replace = false): void {
     captureMessageSnapshot(node.id);
     if (node.floor === 0) { persistWorkspace(); return; }
     workspaceStore.setState(draft => {
-        const target = draft.messages.find(item => item.id === node.id)!;
+        const messages = original(draft)!.messages;
+        const index = messages.findIndex(item => item.id === node.id);
+        const target = messages[index];
         const key = swipeId(target);
-        target.branchBases ??= {};
-        if (replace || !target.branchBases[key]) target.branchBases[key] = target.branchStates![key];
+        if (!replace && target.branchBases?.[key]) return;
+        const updated = messages.slice();
+        updated[index] = { ...target, branchBases: { ...target.branchBases, [key]: target.branchStates![key] } };
+        draft.messages = updated;
     });
     persistWorkspace();
 }
@@ -288,6 +296,9 @@ export async function retryStoryFrom(id: string, index?: number, internal = fals
         copy.swipes = [structuredClone(checkpoint.reply?.swipe ?? copy.swipes[selected])]; copy.swipeIds = [selectedKey]; copy.activeSwipeIndex = 0;
         const replies = source.nativePluginReplies?.[selectedKey];
         copy.nativePluginReplies = replies ? { [selectedKey]: replies } : undefined;
+        const direction = source.luminaDirections?.[selectedKey];
+        copy.luminaDirections = direction ? { [selectedKey]: direction } : undefined;
+        const attachments=source.nativeAttachments?.[selectedKey];copy.nativeAttachments=attachments?{[selectedKey]:attachments}:undefined;
         for (const key of ['swipeVariables', 'swipeChatVariables', 'swipeTimedStates', 'swipeTemplateStates', 'helperSwipeInfo', 'tipsy_template_source', 'tipsy_template_render', 'tipsy_template_variables_initialized']) {
             const table = copy.extra?.[key] as Record<string, unknown> | undefined;
             if (table) copy.extra![key] = { 0: table[selected] };

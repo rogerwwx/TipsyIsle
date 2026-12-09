@@ -21,22 +21,30 @@ export function initializeWorkspace(): Promise<void> {
     const report = diagnosticOperation('启动', '载入应用');
     let stage = '连接原生运行环境';
     return bootstrap = (async () => {
+        const times: string[] = [];
+        let since = performance.now();
+        const measured = (label: string) => { const now = performance.now(); times.push(`${label} ${Math.round(now - since)} ms`); since = now; };
         await initializeNativeRuntime();
+        measured('原生连接');
         stage = '读取主题和设置';
         await hydrateThemeFromPlatform();
         await hydrateAppearance();
         await hydrateStorySettings();
         await loadConnections().catch(() => {});
+        measured('主题及设置');
         const finish = suspendRegisteredPersistence();
         try {
             stage = '恢复会话与变量';
             await hydrateVariablesFromPlatform();
+            measured('变量读取');
             await hydrateWorkspaceFromPlatform(false);
+            measured('恢复工作区');
             stage = '载入扩展目录';
             await refreshExtensionCatalog();
             await initializeStoryChanges(authorMessageRevision, registeredSnapshots()).catch(error => console.warn('无法载入插件存档日志', error));
             await finish(true);
-            report('成功', { stage: '工作区就绪' });
+            measured('扩展与保存确认');
+            report('成功', { stage: '工作区就绪', detail: times.join('；') });
             observeNativeRoutes();
             void initializeNativePlugins().catch(() => {});
             // Sync initialization itself waits for the author runtime and a quiet moment.

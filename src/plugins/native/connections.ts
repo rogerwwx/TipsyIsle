@@ -6,13 +6,15 @@ import { getSchemaValues } from '../../registry/schema-registry';
 import { enqueuePersistentOperation } from '../../store/persistence';
 import { createReactiveStore } from '../../store/reactive-store';
 import { PluginApiError } from './errors';
-import { workflow } from './image-protocol';
+import { imageProtocol, isNovelAiV5, isNovelAiV5Medium, supportsGroupReferences, workflow } from './image-protocol';
+import { profileFor } from './image-backend-profile';
 
 const key = 'native_plugin_model_connections';
 export interface Connection extends ModelConnection { baseUrl: string; apiKey: string; source: string; workflowText?:string; slotOverrides?:Record<string,[string,string]>; preservePng?:boolean; provider?: StreamCompletionRequest['provider']; headers?: Record<string, string> }
 const modelKind = z.enum(['chat', 'image', 'speech', 'embedding']);
 const customSchema = z.strictObject({ label: z.string().trim().min(1).max(80), model: z.string().trim().min(1).max(300),
-    baseUrl: z.url(), apiKey: z.string().max(4000), kind: modelKind, providerKind:z.enum(['openai','moss','gemini','novelai','comfyui','webui']).optional(), preservePng:z.boolean().optional(), workflowText:z.string().max(512000).optional(),slotOverrides:z.partialRecord(z.enum(['prompt','negativePrompt','seed','width','height','charRef','styleRef']),z.tuple([z.string(),z.string()])).optional() });
+    backendCapabilities:z.strictObject({promptStyle:z.enum(['tag','natural']).optional(), backendProfile:z.enum(['nai45','nai5','nai5-medium','gpt-image','gemini-image','workflow-tag','workflow-natural']).optional()}).optional(),
+    baseUrl: z.url(), apiKey: z.string().max(4000), kind: modelKind, providerKind:z.enum(['openai','moss','gemini','novelai','comfyui','webui']).optional(), maxRefImages:z.number().int().min(1).max(8).optional(), supportsComboRef:z.boolean().optional(), preservePng:z.boolean().optional(), workflowText:z.string().max(512000).optional(),slotOverrides:z.partialRecord(z.enum(['prompt','negativePrompt','seed','width','height','charRef','styleRef']),z.tuple([z.string(),z.string()])).optional() });
 export type ConnectionInput = z.infer<typeof customSchema>;
 export const connectionStore = createReactiveStore<{ items: Connection[] }>(() => ({ items: [] }));
 let loading: Promise<void> | undefined;
@@ -25,7 +27,22 @@ export function httpEndpoint(value: string) {
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) throw new PluginApiError('INVALID_ARGUMENT', '地址必须是 HTTP(S)，且不能包含登录信息');
     return url;
 }
-export const connectionSummary = ({ id, label, model, kinds, providerKind, imageCapabilities, workflowProfiles }: Connection): ModelConnection => ({ id, label, model, kinds, providerKind, imageCapabilities, workflowProfiles });
+function novelAiV5Capabilities(model: string): NonNullable<ModelConnection['imageCapabilities']> {
+    const capabilities: NonNullable<ModelConnection['imageCapabilities']> = ['aspectRatio', 'characterReference', 'seed', 'spatialActors'];
+    if (!isNovelAiV5Medium(model)) capabilities.push('negativePrompt');
+    return capabilities;
+}
+export const connectionSummary = ({ id, label, model, kinds, providerKind, imageCapabilities, backendCapabilities, workflowProfiles, maxRefImages, supportsComboRef, baseUrl }: Connection,inferProfile=true): ModelConnection => {
+    const protocol = kinds.includes('image') ? imageProtocol(providerKind ?? 'openai', model, URL.canParse(baseUrl) ? new URL(baseUrl).hostname : '') : undefined;
+    const summary: ModelConnection = { id, label, model, kinds, providerKind:protocol ?? providerKind, backendCapabilities, workflowProfiles, maxRefImages,
+        supportsComboRef: !!supportsComboRef && !!protocol && supportsGroupReferences(protocol),
+        imageCapabilities: protocol === 'novelai' && isNovelAiV5(model) ? novelAiV5Capabilities(model)
+            : protocol === 'moss' ? imageCapabilities?.filter(capability => capability !== 'characterReference' && capability !== 'styleReference') : imageCapabilities,
+    };
+    const profile = inferProfile && profileFor(summary);
+    if (profile) summary.backendCapabilities = { ...backendCapabilities, backendProfile: profile };
+    return summary;
+};
 export function saveConnection(input: ConnectionInput, id?: string) {
     return enqueuePersistentOperation(async () => {
         await loadConnections();
@@ -34,11 +51,15 @@ export function saveConnection(input: ConnectionInput, id?: string) {
         const entry: Connection = { ...config, id: id ?? crypto.randomUUID(), kinds: [kind], source: 'openai' };
         if(kind==='image') {
             entry.providerKind ??= 'openai';
-            entry.imageCapabilities = entry.providerKind === 'moss'
-                ? ['aspectRatio', 'negativePrompt', 'seed']
-                : ['aspectRatio', 'characterReference', 'styleReference'];
-            if (['novelai', 'webui', 'comfyui'].includes(entry.providerKind)) entry.imageCapabilities.push('negativePrompt', 'seed');
-            if(entry.providerKind==='novelai')entry.imageCapabilities.push('spatialActors');
+            if (entry.providerKind === 'novelai' && isNovelAiV5(entry.model)) {
+                entry.imageCapabilities = novelAiV5Capabilities(entry.model);
+            } else {
+                entry.imageCapabilities = entry.providerKind === 'moss'
+                    ? ['aspectRatio', 'negativePrompt', 'seed']
+                    : ['aspectRatio', 'characterReference', 'styleReference'];
+                if (['novelai', 'webui', 'comfyui'].includes(entry.providerKind)) entry.imageCapabilities.push('negativePrompt', 'seed');
+                if (entry.providerKind === 'novelai') entry.imageCapabilities.push('spatialActors');
+            }
             if(entry.providerKind==='comfyui') { const {graph,slots}=workflow(config.workflowText ?? '');for(const [slot,edge] of Object.entries(config.slotOverrides ?? {})){if(!edge || !Object.hasOwn(graph[edge[0]]?.inputs ?? {},edge[1]))throw new Error('无效的工作流槽位');slots[slot]=edge;}entry.workflowProfiles=[{id:'default',label:entry.label,slots:Object.keys(slots)}];entry.imageCapabilities.push('workflowSlots'); }
         }
         const items = [...connectionStore.getState().items.filter(item => item.id !== entry.id), entry];
@@ -78,7 +99,7 @@ async function availableConnections(): Promise<Connection[]> {
     const flavor = await detectRuntimeFlavor();
     return items.filter(item => flavor === 'local-gateway' || flavor==='tauri-native' && !item.provider && ['makersuite','gemini','anthropic','claude','openai-responses'].includes(item.source) || !item.provider && !['claude', 'anthropic', 'makersuite', 'gemini', 'vertexai', 'openai-responses'].includes(item.source));
 }
-export async function connectionChoices() { return (await availableConnections()).map(connectionSummary); }
+export async function connectionChoices(inferProfile=true) { return (await availableConnections()).map(connection=>connectionSummary(connection,inferProfile)); }
 export async function authorizedConnection(id: string, kind: ModelKind, grants: string[]) {
     if (!grants.includes(id)) throw new PluginApiError('PERMISSION_DENIED', '请在插件权限中选择允许使用的模型连接');
     const connection = (await availableConnections()).find(item => item.id === id && item.kinds.includes(kind));

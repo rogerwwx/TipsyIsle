@@ -170,12 +170,19 @@ export class TemplateRuntime {
             characterJailbreak: this.input.character.postHistoryInstructions, examples: this.input.character.mesExample,
             lastMessageId: this.input.messages.length - 1,
             lastMessage: this.input.messages.at(-1)?.content,
-            lastUserMessage: this.input.macroLastUserMessage ?? [...this.input.messages].reverse().find(message => message.role === 'user')?.content,
-            lastCharMessage: [...this.input.messages].reverse().find(message => message.role === 'assistant')?.content,
+            lastUserMessage: this.input.macroLastUserMessage ?? this.lastRoleMessage('user')?.content,
+            lastCharMessage: this.lastRoleMessage('assistant')?.content,
             variableScopes: this.variableScopes(),
             onSetVariable: this.environment.isDryRun ? undefined : this.recordLocalChange,
             onSetGlobalVariable: this.environment.isDryRun ? undefined : (key: string, value: unknown) => { this.globalChanges[key] = value; },
         };
+    }
+    private lastRoleMessage(role: ChatMessageNode['role'], visibleOnly = false) {
+        const messages = this.input.messages;
+        for (let index = messages.length - 1; index >= 0; index--) {
+            const node = messages[index];
+            if (node.role === role && (!visibleOnly || !node.isHidden)) return node;
+        }
     }
     variableScopes() {
         const node = this.message(this.currentMessageId);
@@ -633,6 +640,7 @@ export class TemplateRuntime {
         const [kind, when] = stage.split('_');
         if (!this.features.enabled || (kind === 'generate' ? !this.features.generate_loader_enabled || this.environment.runType !== 'preparation' && !this.features.generate_enabled : !this.features.render_loader_enabled || !this.features.render_enabled)) return '';
         const prefix = `[${kind.toUpperCase()}:${index === undefined ? '' : `${index}:`}${when.toUpperCase()}]`;
+        if (!this.workingLorebooks.some(book => book.entries.some(entry => entry.comment.startsWith(prefix) || entry.content.startsWith('@@') && entry.content.includes(`@@${stage}`)))) return '';
         const candidates = this.enabledEntries().filter(entry => {
             if (initialEntry(entry) || entry.comment.includes('@INJECT') || parseWorldInfoDecorators(entry.content).has('only_preload')) return false;
             const decorator = parseWorldInfoDecorators(entry.content).decorators.find(item => item.name === stage && item.argument.trim() === (index === undefined ? '' : String(index)));
@@ -1205,9 +1213,9 @@ export class TemplateRuntime {
                 userName: this.input.userName, assistantName: this.input.character.name, charName: this.input.character.name,
                 chatId: this.input.chatId, model: this.input.modelName ?? '', characterId: (this.input.characterCatalog ?? [this.input.character]).findIndex(card => card.id === this.input.character.id),
                 charAvatar: this.input.characterAvatar ?? this.input.character.avatar ?? '', userAvatar: this.input.persona?.image ?? '', groups: [], groupId: null,
-                lastUserMessageId: [...this.input.messages].reverse().find(message => message.role === 'user')?.floor ?? -1,
-                lastCharMessageId: [...this.input.messages].reverse().find(message => message.role === 'assistant' && !message.isHidden)?.floor ?? -1,
-                lastMessageId: this.input.messages.length - 1, lastUserMessage: [...this.input.messages].reverse().find(message => message.role === 'user')?.content ?? '', lastCharMessage: [...this.input.messages].reverse().find(message => message.role === 'assistant')?.content ?? '',
+                lastUserMessageId: this.lastRoleMessage('user')?.floor ?? -1,
+                lastCharMessageId: this.lastRoleMessage('assistant', true)?.floor ?? -1,
+                lastMessageId: this.input.messages.length - 1, lastUserMessage: this.lastRoleMessage('user')?.content ?? '', lastCharMessage: this.lastRoleMessage('assistant')?.content ?? '',
                 define: (key: string, value: any, merge = false) => {
                     this.hooks.assertWritable?.();
                     if (typeof key !== 'string' || !safePath(key)) throw new Error('无效模板 define 路径');

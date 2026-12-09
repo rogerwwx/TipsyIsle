@@ -4,13 +4,15 @@ import { createReactiveStore } from '../../store/reactive-store';
 import type { ChatMessageNode } from '../../types';
 import { AnchoredDialog } from '../../shell/AnchoredDialog';
 import { Icon } from '../../shell/Icon';
+import { captureReadingBookmark, readReadingBookmark, readingSwipeId } from '../../shell/reading-bookmark';
 import { nativePluginStore, errorMessage } from './catalog';
 import { listNativeCommands, runNativeCommand, watchNativeCommand, type CommandSession, type PluginCommand } from './host';
-import { liveStory, messageRef, type StoryView } from './story-port';
+import { liveStory, messageRef, sameMessageRef, type StoryView } from './story-port';
 import { PluginPanel, SurfaceTask } from './PluginSurface';
+import { indexSlot } from './profile-extensions';
 import './native-plugins.css';
 
-interface Request { commands: PluginCommand[]; view: StoryView; target?: MessageRef; selected?: PluginCommand; nonce: number; anchor?: HTMLElement }
+interface Request { commands: PluginCommand[]; view: StoryView; target?: MessageRef; media?: CommandInput['media']; reading?: MessageRef; selected?: PluginCommand; nonce: number; anchor?: HTMLElement }
 const picker = createReactiveStore<{ request: Request | null }>(() => ({ request: null }));
 let sequence = 0;
 const close = () => picker.setState({ request: null });
@@ -23,15 +25,15 @@ export function openMessagePluginPicker(id: string, swipe: string, updatedAt?: n
     picker.setState({ request: { commands, view, target, nonce: ++sequence } });
 }
 
-export function openPluginMessageCommand(pluginId: string, commandId: string, node: ChatMessageNode) {
+export function openPluginMessageCommand(pluginId: string, commandId: string, node: ChatMessageNode, media?: CommandInput['media']) {
     const view = liveStory();
     const target = messageRef(node);
     const liveNode = view.path.find(item => item.id === node.id);
-    if (!liveNode || messageRef(liveNode).revision !== target.revision) throw new Error('这条回复已经改变，请重试');
-    const commands = listNativeCommands('message', view, target);
+    if (!liveNode || !sameMessageRef(messageRef(liveNode), target)) throw new Error('这条回复已经改变，请重试');
+    const commands = listNativeCommands('message', view, target, !!media);
     const matched = commands.find(item => item.plugin.manifest.id === pluginId && item.spec.id === commandId);
     if (!matched) throw new Error(`找不到插件命令：${commandId}`);
-    picker.setState({ request: { commands: [matched], selected: matched, view, target, nonce: ++sequence } });
+    picker.setState({ request: { commands: [matched], selected: matched, view, target, media, nonce: ++sequence } });
 }
 
 export function PluginButtons({ message, onOpen }: { message?: ChatMessageNode; onOpen?(): void }) {
@@ -52,7 +54,16 @@ export function WorkspacePluginMenu() {
     const view = liveStory(), commands = listNativeCommands('workspace', view);
     if (!commands.length) return null;
     return <button type="button" className="ttm-icon-btn ttm-native-workspace-trigger" title="插件工具" aria-label="插件工具" aria-haspopup="dialog"
-        onClick={event => picker.setState({ request: { commands, view, nonce: ++sequence, anchor: event.currentTarget } })}><Icon name="plugin" /></button>;
+        onClick={event => {
+            const stream = document.querySelector<HTMLElement>('.ttm-chat-stream');
+            const rows = stream?.querySelectorAll<HTMLElement>(':scope > [data-message-id]');
+            const visible = stream && stream.clientHeight && rows?.length
+                ? captureReadingBookmark(stream.getBoundingClientRect().top, rows.length, index => rows[index])
+                : undefined;
+            const bookmark = visible ?? (view.ref && readReadingBookmark(view.ref.chatId));
+            const reading = view.path.find(node => node.id === bookmark?.messageId && readingSwipeId(node) === bookmark.swipeId);
+            picker.setState({ request: { commands, view, reading: reading && messageRef(reading), nonce: ++sequence, anchor: event.currentTarget } });
+        }}><Icon name="plugin" /></button>;
 }
 
 function CommandDialog({ request }: { request: Request }) {
@@ -65,20 +76,20 @@ function CommandDialog({ request }: { request: Request }) {
     const delivered = useRef(new Set<string>());
     const running = useRef<AbortController>();
     const cancel = () => { const controller = running.current; running.current = undefined; controller?.abort(); };
-    const session = (command: PluginCommand): CommandSession => ({ command, view: request.view, target: request.target });
+    const session = (command: PluginCommand): CommandSession => ({ command, view: request.view, target: request.target, media: request.media, reading: request.reading });
     useEffect(() => {
         const subscriptions = (selected ? [selected] : request.commands).map(command => watchNativeCommand(session(command), () => {
             cancel(); setPending(false); setInvalid(true);
         }));
         return () => subscriptions.forEach(unsubscribe => unsubscribe());
     }, [selected, request]);
-    const run = async (command: PluginCommand, action?: CommandInput['action']) => {
+    const run = async (command: PluginCommand, action?: CommandInput['action'], indexRefresh=false) => {
         if (running.current || invalid) return;
         const controller = new AbortController();
         running.current = controller;
         setPending(true); setError('');
         try {
-            const panel = await runNativeCommand(session(command), controller.signal, action);
+            const panel = await runNativeCommand(session(command), controller.signal, action, indexRefresh);
             if (controller.signal.aborted) return;
             if (panel) setReply(previous => ({ panel, step: (previous?.step ?? 0) + 1 })); else close();
         } catch (error) { if (!controller.signal.aborted) setError(errorMessage(error)); }
@@ -86,6 +97,12 @@ function CommandDialog({ request }: { request: Request }) {
     };
     useEffect(() => { if (selected) void run(selected); return cancel; }, [selected]);
     const task = reply?.panel.task;
+    useEffect(()=>{
+        const state=reply?.panel.state;
+        if(pending || error || invalid || !selected || selected.spec.location!=='workspace' || !indexSlot(selected.plugin)?.commands.includes(selected.spec.id) || !state || typeof state!=='object' || Array.isArray(state) || state.pending!==true)return;
+        const timer=setTimeout(()=>void run(selected,{id:'refresh',values:{},state},true),850);
+        return ()=>clearTimeout(timer);
+    },[reply,selected,pending,invalid,error]);
     useEffect(() => {
         if (!pending && !invalid && selected && task?.onFinished && completion?.id === task.id && !delivered.current.has(task.id)) {
             delivered.current.add(task.id);
@@ -104,7 +121,7 @@ function CommandDialog({ request }: { request: Request }) {
             {pending && <p role="status" className="ttm-settings-note ttm-native-pending">正在显影与处理…</p>}
             {error && <p role="alert" className="ttm-native-error">{error}</p>}
             {task && owner && <SurfaceTask key={task.id} owner={owner} id={task.id} onFinished={state => setCompletion({ id: task.id, state })} />}
-            {reply && selected && owner && <PluginPanel key={reply.step} owner={owner} panel={reply.panel} disabled={pending} onAction={action => void run(selected, action)} />}
+            {reply && selected && owner && <PluginPanel key={reply.step} owner={owner} permissions={selected.plugin.grants} panel={reply.panel} disabled={pending} onAction={action => void run(selected, action)} />}
             {error && !reply && selected && <button type="button" className="ttm-btn-secondary" disabled={pending} onClick={() => void run(selected)}>重试</button>}
         </>}
     </AnchoredDialog>;

@@ -17,6 +17,10 @@ async function loadModule(entryPoint) {
         format: 'esm',
         platform: 'node',
         packages: 'external',
+        plugins: [{ name: 'stub-raw-imports', setup(builder) {
+            builder.onResolve({ filter: /\?raw$/ }, args => ({ path: args.path, namespace: 'stub-raw' }));
+            builder.onLoad({ filter: /.*/, namespace: 'stub-raw' }, () => ({ contents: 'export default "";' }));
+        } }],
     });
     await fs.writeFile(bundleFile, bundle.outputFiles[0].text, 'utf8');
     try {
@@ -46,8 +50,10 @@ const {
     shouldRemoveOnceInjectionsOnIframeGenerationEnded,
 } = await loadModule('src/compatibility/helper-generation-policy.ts');
 
-const { readMvuPatchBlocks } = await loadModule('src/pipeline/mvu-patch.ts');
+const { readMvuPatchBlocks, readMvuPatchPayload, isMvuPatchFormatError } = await loadModule('src/pipeline/mvu-patch.ts');
 const { readMvuCommands, settleMvuWithoutScripts } = await loadModule('src/pipeline/mvu-commands.ts');
+const { appendMvuRepair, markMvuUpdateUnapplied } = await loadModule('src/pipeline/mvu-repair.ts');
+const { isLocalNetworkAddress, requireLocalNetwork, platformFetch } = await loadModule('src/core/native-runtime.ts');
 
 test('resolveProxyPresets returns empty list when no proxy or connection url is configured', () => {
     assert.deepEqual(resolveProxyPresets({}), []);
@@ -245,4 +251,102 @@ test('MVU JSONPatch parser tolerates empty/comment/object blocks and skips non-M
         settleMvuWithoutScripts({ stat_data: { a: 1 } }, '<UpdateVariable><JSONPatch>"not an array"</JSONPatch></UpdateVariable>', () => {}),
         /JSONPatch 必须是操作数组（最多 4096 项）/,
     );
+});
+
+test('MVU repairs only outer patch punctuation and preserves complete operation values', async () => {
+    const first = { op: 'replace', path: '/a', value: { nested: [1, 'text with }, { and ]'] } };
+    const second = { op: 'replace', path: '/b', value: null };
+    const original = { stat_data: { a: 0, b: 1 } };
+    const firstText = JSON.stringify(first), secondText = JSON.stringify(second);
+    for (const body of [`${firstText},\n${secondText}`, `${firstText}\n${secondText}`, `[${firstText},${secondText}`, `${firstText},${secondText}]`]) {
+        assert.deepEqual(readMvuPatchPayload(body, false).patches, [first, second]);
+        const result = await settleMvuWithoutScripts(original, `<UpdateVariable><JSONPatch>${body}</JSONPatch></UpdateVariable>`, assert.fail);
+        assert.deepEqual(result.stat_data, { a: first.value, b: null });
+    }
+    const yaml = '- op: replace\n  path: /b\n  value: null';
+    assert.deepEqual(readMvuPatchPayload(yaml).patches, [second]);
+    assert.deepEqual(original.stat_data, { a: 0, b: 1 });
+});
+
+test('MVU refuses missing values, truncated operations, and unclosed tags without writing partial variables', async () => {
+    const valid = '{"op":"replace","path":"/a","value":2}';
+    const bodies = [
+        `${valid}, {"op":"replace","path":"/b","value":}`,
+        `${valid}, {"op":"replace","path":"/b","value":"half`,
+        `${valid}, {"op":"replace","path":"/b","value":[7,`,
+        `${valid}, {"op":"replace","path":"/b"}`,
+        `${valid}, {"op":"replace","path":"/missing","value":4}`,
+        `${valid}, {"op":"replace","path":"/__proto__/b","value":4}`,
+        '- op: replace\n  path: /b\n  value:',
+    ];
+    const before = { stat_data: { a: 1, b: 1 } };
+    const messages = bodies.map(body => `正文<UpdateVariable><JSONPatch>${body}</JSONPatch></UpdateVariable>`);
+    messages.push(`正文<UpdateVariable><JSONPatch>${valid}</JSONPatch>`, `正文<UpdateVariable><JSONPatch>${valid}`);
+    for (const message of messages) {
+        await assert.rejects(settleMvuWithoutScripts(before, message, assert.fail, true), { name: 'MvuPatchFormatError' });
+        assert.deepEqual(before.stat_data, { a: 1, b: 1 });
+        const repaired = appendMvuRepair(markMvuUpdateUnapplied(message).trimEnd(), `<UpdateVariable><JSONPatch>[${valid}]</JSONPatch></UpdateVariable>`);
+        assert.ok(repaired.startsWith('正文'));
+        assert.equal(readMvuCommands(repaired).commands.length, 1);
+    }
+});
+
+test('MVU replays only the correction after a failed mixed update and ignores markers inside patch values', async () => {
+    const before = { stat_data: { count: 1 } };
+    const original = '回复正文\n<UpdateVariable>\n_.add("count", 50);\n<JSONPatch>[{"op":"replace","path":"/missing","value":5}]</JSONPatch>\n</UpdateVariable>';
+    await assert.rejects(settleMvuWithoutScripts(before, original, assert.fail, true), { name: 'MvuPatchFormatError' });
+    assert.equal(before.stat_data.count, 1);
+    const marked = markMvuUpdateUnapplied(original);
+    assert.equal(readMvuCommands(marked).commands.length, 0);
+    const block = '<UpdateVariable><JSONPatch>[{"op":"delta","path":"/count","value":2}]</JSONPatch></UpdateVariable>';
+    const repaired = appendMvuRepair(marked, block);
+    assert.ok(repaired.startsWith(original));
+    assert.equal(readMvuCommands(repaired).commands.length, 1);
+    assert.equal((await settleMvuWithoutScripts(before, repaired, assert.fail, true)).stat_data.count, 3);
+    const second = appendMvuRepair(repaired, block);
+    assert.equal((await settleMvuWithoutScripts(before, second, assert.fail, true)).stat_data.count, 5);
+    const markerValue = 'literal\n<!-- mvu:unapplied-update -->\n<UpdateVariable>still a string</UpdateVariable>';
+    const withLiteral = `<UpdateVariable><JSONPatch>[{"op":"add","path":"/text","value":${JSON.stringify(markerValue)}}]</JSONPatch></UpdateVariable>`;
+    assert.equal((await settleMvuWithoutScripts(before, withLiteral, assert.fail, true)).stat_data.text, markerValue);
+});
+
+test('extra-model text and tool results use the same MVU patch repair and reject truncation', async () => {
+    const { normalizeExtraAnalysisResult } = await loadModule('src/compatibility/mvu-extra-analysis.ts');
+    const first = { op: 'replace', path: '/a', value: 2 }, second = { op: 'replace', path: '/b', value: 3 };
+    const list = `${JSON.stringify(first)},\n${JSON.stringify(second)}`;
+    const toolResult = args => ({ content: '', tool_calls: [{ function: { name: 'update_variables', arguments: args } }] });
+    for (const response of [list, `<UpdateVariable><JSONPatch>${list}</JSONPatch></UpdateVariable>`, toolResult(list),
+        toolResult(JSON.stringify({ analysis: '两项更新', json_patch: [first, second] }))]) {
+        const block = normalizeExtraAnalysisResult(response);
+        assert.deepEqual(readMvuPatchBlocks(block)[0].patches, [first, second]);
+        if (response.tool_calls && response.tool_calls[0].function.arguments.includes('analysis')) assert.match(block, /两项更新/);
+    }
+    assert.deepEqual(readMvuPatchBlocks(normalizeExtraAnalysisResult(toolResult(JSON.stringify({ json_patch: first }))))[0].patches, [first]);
+    for (const response of [`<UpdateVariable><JSONPatch>${list}</JSONPatch>`, toolResult('[{"op":"replace","path":"/a","value":')]) {
+        assert.throws(() => normalizeExtraAnalysisResult(response), isMvuPatchFormatError);
+    }
+    assert.equal(isMvuPatchFormatError(Object.assign(new Error('from the author frame'), { name: 'MvuPatchFormatError' })), true);
+});
+
+test('LAN permission checks are silent by default and duplicate requests share one Android prompt', async t => {
+    for (const url of ['http://192.168.1.4', 'https://10.0.0.1', 'http://172.31.1.2', 'http://169.254.1.2', 'http://box.local.',
+        'http://[fd00::1]', 'http://[fe80::1]', 'http://[::ffff:192.168.1.2]']) assert.equal(isLocalNetworkAddress(url), true, url);
+    for (const url of ['http://localhost', 'http://127.0.0.1', 'http://[::1]', 'http://172.32.1.2', 'https://10.example.com',
+        'https://example.com', 'http://[2001:db8::1]']) assert.equal(isLocalNetworkAddress(url), false, url);
+    await requireLocalNetwork(true);
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    t.after(() => previous ? Object.defineProperty(globalThis, 'window', previous) : delete globalThis.window);
+    const calls = [];
+    let granted = false, resolvePrompt;
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: { invoke(command, args) {
+        calls.push([command, args.request]);
+        return args.request ? new Promise(resolve => { resolvePrompt = resolve; }) : Promise.resolve(granted);
+    } } } });
+    await assert.rejects(platformFetch('http://192.168.0.2'), /未授权局域网访问/);
+    const first = requireLocalNetwork(true), second = requireLocalNetwork(true);
+    assert.deepEqual(calls, [['tipsy_local_network_permission', false], ['tipsy_local_network_permission', true]]);
+    granted = true; resolvePrompt(true);
+    await Promise.all([first, second, requireLocalNetwork()]);
+    granted = false;
+    await assert.rejects(requireLocalNetwork(), /系统设置/);
 });

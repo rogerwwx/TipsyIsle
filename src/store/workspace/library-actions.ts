@@ -4,6 +4,7 @@ import { listChatArchives, loadChatArchive, clearChatArchives, summarizeChat, ty
 import { batchReactiveUpdates, cloneStateValue, withoutStoreNotifications } from '../reactive-store';
 import { normalizeCharacterCard, normalizeLorebook, normalizePreset, normalizeRegexScripts } from '../../pipeline/normalizer';
 import { emptyStory } from '../../core/empty-workspace';
+import { original } from 'immer';
 import { embedCharacterCardIntoPng } from '../../core/png-chunk-codec';
 import { importCharacterFile } from '../../core/character-import';
 import { platformStorage } from '../../core/platform-bridge';
@@ -149,10 +150,11 @@ export function bindHelperChatWorldbook(chatId: string, name: string | null): vo
 
 export function writeHelperWorldbook(book: NormalizedLorebook): void {
     workspaceStore.setState(draft => {
-        if (draft.storyWorldbooks?.some(item => item.id === book.id)) { draft.storyWorldbooks = draft.storyWorldbooks.map(item => item.id === book.id ? book : item); return; }
-        const exists = draft.lorebooks.some(item => item.id === book.id);
-        draft.lorebooks = exists ? draft.lorebooks.map(item => item.id === book.id ? book : item) : [...draft.lorebooks, book];
-        draft.characters = draft.characters.map(card => card.characterBook?.id === book.id || card.embeddedLorebook?.id === book.id
+        const state = original(draft)!;
+        if (state.storyWorldbooks?.some(item => item.id === book.id)) { draft.storyWorldbooks = state.storyWorldbooks.map(item => item.id === book.id ? book : item); return; }
+        const exists = state.lorebooks.some(item => item.id === book.id);
+        draft.lorebooks = exists ? state.lorebooks.map(item => item.id === book.id ? book : item) : [...state.lorebooks, book];
+        draft.characters = state.characters.map(card => card.characterBook?.id === book.id || card.embeddedLorebook?.id === book.id
             ? { ...card, ...(card.characterBook?.id === book.id ? { characterBook: book } : {}), ...(card.embeddedLorebook?.id === book.id ? { embeddedLorebook: book } : {}) } : card);
     });
 }

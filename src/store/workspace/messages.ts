@@ -20,13 +20,13 @@ export function messageNotification(id: string) { return messageNotifications.ge
 
 export function clearMessageNotification(id: string) { messageNotifications.delete(id); }
 
-export function notifyMessage(event: string, node: ChatMessageNode): void {
+export function notifyMessage(event: string, node: ChatMessageNode, signal?: AbortSignal): void {
     if (workspaceStore.getState().sessionKind === 'free') return;
     const session = workspaceStore.getState().activeChatId, epoch = workspaceStore.getState().branchEpoch;
     const promise = (async () => {
         await tavernEventBus.emit(event, node);
         if (workspaceStore.getState().activeChatId !== session || workspaceStore.getState().branchEpoch !== epoch) return;
-        await commandCompatibilityRuntime('event', [event, node.floor]);
+        await commandCompatibilityRuntime('event', [event, node.floor], false, false, signal);
         if (workspaceStore.getState().activeChatId === session && !workspaceStore.getState().isGenerating) await refreshMessageTemplates();
         if (workspaceStore.getState().activeChatId === session && workspaceStore.getState().branchEpoch === epoch) {
             if (workspaceStore.getState().activeLeafId === node.id) sealBranchPoint();
@@ -38,7 +38,7 @@ export function notifyMessage(event: string, node: ChatMessageNode): void {
     void promise.catch(error => setStatusBanner(String(error)));
 }
 
-export function appendChatMessage(role: 'user' | 'assistant' | 'system', content: string): ChatMessageNode {
+export function appendChatMessage(role: 'user' | 'assistant' | 'system', content: string, signal?: AbortSignal): ChatMessageNode {
     const state = workspaceStore.getState();
     const card = getActiveCharacter(state);
     const path = getActiveChatMessages(state);
@@ -81,7 +81,7 @@ export function appendChatMessage(role: 'user' | 'assistant' | 'system', content
     });
     persistWorkspace();
     captureMessageSnapshot(newNode.id);
-    notifyMessage(role === 'user' ? 'message_sent' : 'message_received', newNode);
+    notifyMessage(role === 'user' ? 'message_sent' : 'message_received', newNode, signal);
     if (!state.isGenerating) schedulePreview();
     return newNode;
 }

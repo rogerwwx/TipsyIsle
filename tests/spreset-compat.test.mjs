@@ -14,7 +14,6 @@ const bundle = await build({
             export * from './src/core/platform-bridge';
             export * from './src/core/gemini-completion';
             export * from './src/core/claude-completion';
-            export * from './examples/plugins/lumina-director/tension-gate';
         `,
         resolveDir: process.cwd(),
     },
@@ -39,8 +38,6 @@ const {
     streamLlmCompletion,
     requestGeminiCompletion,
     requestClaudeCompletion,
-    narrative,
-    shots,
 } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`);
 
 const realMeowssiahPath =
@@ -334,23 +331,6 @@ test('OpenAI, Gemini, and gateway protocols preserve tool names, thoughtSignatur
         true,
     );
     assert.equal(gatewayMsgs.at(-1).role, 'assistant', 'noPrefillModel must not flatten thoughtSignature assistant message to user');
-});
-
-test('Lumina tension-gate strips CatGod meta tags and extracts prose from <game>', () => {
-    const sample = `<think_nya>secret planning</think_nya><!--</think>-->
-<game>
-雨滴顺着神社屋檐滑落，少女回过头望向走廊尽头。
-</game>
-<options>A. 上前\nB. 观望</options>
-<report_nya>state ok</report_nya>`;
-    const clean = narrative(sample);
-    assert.equal(clean.includes('secret planning'), false);
-    assert.equal(clean.includes('state ok'), false);
-    assert.equal(clean.includes('观望'), false);
-    assert.ok(clean.includes('雨滴顺着神社屋檐滑落'));
-    const extracted = shots(sample);
-    assert.ok(extracted.length >= 1);
-    assert.ok(extracted[0].part.includes('雨滴顺着神社屋檐滑落'));
 });
 
 if (fs.existsSync(realMeowssiahPath)) {

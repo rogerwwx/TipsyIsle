@@ -1,8 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import type { CommandInput, Panel, PanelActionIcon, SurfaceBlock, TaskView } from '../../../packages/plugin-sdk/index.js';
+import type { CommandInput, Panel, PanelActionIcon, Permission, SurfaceBlock, TaskView } from '../../../packages/plugin-sdk/index.js';
 import { saveExport } from '../../core/platform-files';
 import { Icon } from '../../shell/Icon';
 import { errorMessage } from './catalog';
+import type { ImagePromptReceipt } from './image-protocol';
 
 const IsolatedLayout = lazy(() => import('./IsolatedLayout'));
 const imageTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif', 'image/avif']);
@@ -69,6 +70,72 @@ function MediaBlock({ owner, block, darkroom }: { owner: string; block: Extract<
             </button>}
         </figcaption>
         {error && <span role="alert" className="ttm-native-error">{error}</span>}
+    </figure>;
+}
+
+function ImagePromptBlock({ owner, block }: { owner: string; block: Extract<SurfaceBlock, { type: 'image-prompt' }> }) {
+    const [opened, setOpened] = useState(!!block.expanded);
+    const [record, setRecord] = useState<ImagePromptReceipt | null>();
+    const [failed, setFailed] = useState(false);
+    const [copyState, setCopyState] = useState('');
+    useEffect(() => {
+        if (!opened) return;
+        let active = true;
+        void import('./media').then(({ loadImagePrompt }) => loadImagePrompt(owner, block.id)).then(value => {
+            if (active) { setRecord(value ?? null); setFailed(false); }
+        }).catch(() => { if (active) setFailed(true); });
+        return () => { active = false; };
+    }, [owner, block.id, opened]);
+    const archived = record === null && block.archived;
+    const sections = record?.sections ?? (archived ? [{ label: '旧版存档 · 不是完整请求', text: archived }] : []);
+    const copy = async () => {
+        try {
+            await navigator.clipboard.writeText(sections.length === 1 ? sections[0].text : sections.map(({label, text}) => `${label}\n${text}`).join('\n\n'));
+            setCopyState('已复制');
+        } catch { setCopyState('无法访问剪贴板，请选中文字复制'); }
+    };
+    return <details className="ttm-native-image-prompt" open={opened} onToggle={event => setOpened(event.currentTarget.open)}>
+        <summary>本图生图提示词</summary>
+        {opened && <div className="ttm-native-image-prompt-body">
+            {record && <p className="ttm-native-panel-subtitle">{record.model} · 发给生图服务的文字</p>}
+            {failed ? <p role="status">提示词读取失败，收起后重新展开可重试。</p>
+                : record === undefined ? <p role="status">正在读取提示词…</p>
+                    : !sections.length ? <p role="status">{record ? '未向工作流的提示词槽注入文字。' : '这张图没有保存提示词。'}</p> : <>
+                        <div className="ttm-native-image-prompt-toolbar">
+                            <button type="button" className="ttm-btn-ghost" onClick={() => void copy()}><Icon name="copy" width={15} height={15} />复制提示词</button>
+                            <span role="status">{copyState}</span>
+                        </div>
+                        {sections.map(({label,text}, index) => <section key={index}>
+                            <h4>{label}</h4><pre tabIndex={0} aria-label={label}>{text}</pre>
+                        </section>)}
+                    </>}
+        </div>}
+    </details>;
+}
+
+export function ReferenceBlock({ owner, permissions, block }: { owner: string; permissions: Permission[]; block: Extract<SurfaceBlock, { type: 'reference' }> }) {
+    const [url, setUrl] = useState('');
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+        if (!block.image) return;
+        const abort = new AbortController();
+        let objectUrl = '';
+        const image = block.image;
+        void import('./media-ref').then(({ resolveReference }) => resolveReference(owner, image, permissions, abort.signal)).then(blob => {
+            if (abort.signal.aborted) return;
+            objectUrl = URL.createObjectURL(blob);
+            setUrl(objectUrl);
+        }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
+        return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
+    }, [owner, permissions, block.image]);
+    return <figure className="ttm-native-reference">
+        <span className="ttm-native-reference-thumb" aria-hidden="true">
+            {url && !failed ? <img src={url} alt="" onError={() => setFailed(true)} /> : <Icon name="user" width={19} height={19} />}
+        </span>
+        <figcaption className="ttm-native-media-copy">
+            <strong>{block.label}</strong>
+            <small>{failed ? '参考图不可用' : block.caption || (block.image ? '参考图' : '暂无参考图')}</small>
+        </figcaption>
     </figure>;
 }
 
@@ -169,7 +236,7 @@ export function SurfaceTask({ owner, id, onFinished }: { owner: string; id: stri
     </section>;
 }
 
-export function PluginPanel({ owner, panel, disabled, onAction }: { owner: string; panel: Panel; disabled: boolean; onAction(action: NonNullable<CommandInput['action']>): void }) {
+export function PluginPanel({ owner, permissions, panel, disabled, onAction }: { owner: string; permissions: Permission[]; panel: Panel; disabled: boolean; onAction(action: NonNullable<CommandInput['action']>): void }) {
     const [values, setValues] = useState<Record<string, string | boolean>>(() => Object.fromEntries((panel.fields ?? []).map(field =>
         [field.id, field.initial ?? (field.type === 'checkbox' ? false : field.options?.[0]?.value ?? '')])));
     const update = (id: string, value: string | boolean) => setValues(current => ({ ...current, [id]: value }));
@@ -192,6 +259,8 @@ export function PluginPanel({ owner, panel, disabled, onAction }: { owner: strin
                 onSelect={(actionId, item, idx) => !disabled && onAction({ id: actionId, values: { ...values, value: item.value ?? String(idx), index: String(idx) }, state: panel.state })} />;
         }
         if (block.type === 'media') return <MediaBlock key={`${index}:${block.id}`} owner={owner} block={block} darkroom={darkroom} />;
+        if (block.type === 'image-prompt') return <ImagePromptBlock key={`prompt:${owner}:${block.id}`} owner={owner} block={block} />;
+        if (block.type === 'reference') return <ReferenceBlock key={index} owner={owner} permissions={permissions} block={block} />;
         return <div className="ttm-native-table" key={index} tabIndex={0}>
             <table><thead><tr>{block.columns.map((label, i) => <th key={i} scope="col">{label}</th>)}</tr></thead>
                 <tbody>{block.rows.map((row, i) => <tr key={i}>{block.columns.map((_, j) => <td key={j}>{row[j]}</td>)}</tr>)}</tbody></table>

@@ -50,12 +50,7 @@ export function ConversationComposer({
                 {shellParts('toolbar')}
                 <button type="button" data-ti-part="more" className={`ttm-chip-btn${toolsOpen ? ' is-active' : ''}`} aria-expanded={toolsOpen} aria-controls="ttm-composer-tools" onClick={() => setToolsOpen(value => !value)}><ShellArt skin={skin} id="more" fallback={<Icon name="more" width={17} height={17} />} />{textOf(skin, 'more')}</button>
             </div>
-            <div id="ttm-composer-tools" className="ttm-composer-tools" data-ti-shell="composer-controls" data-ti-part="more-panel" hidden={!toolsOpen}>
-            {!isFree && (scriptButtons.length > 0 || activeQuickReplies.length > 0 || extensionMenu.length > 0) && <section className="ttm-composer-shortcuts" aria-labelledby="ttm-composer-shortcuts-title">
-                <h3 id="ttm-composer-shortcuts-title">快捷功能</h3>
-                <div className="ttm-composer-quickbar">
-                {extensionMenu.length > 0 && <label className="ttm-btn-secondary"><input type="checkbox" checked={extensionFloors}
-                    onChange={event => setExtensionFloors(event.target.checked)} />楼层扩展</label>}
+            {!isFree && (scriptButtons.length > 0 || activeQuickReplies.length > 0 || extensionMenu.length > 0) && <div className="ttm-composer-quickbar ttm-composer-shortcuts" role="group" aria-label="快捷功能" data-ti-shell="composer-controls">
                 {extensionMenu.map(button => <button type="button" key={button.id} className="ttm-btn-secondary" disabled={!canPlay}
                     onClick={() => {
                         setToolsOpen(false); onOpenExtension();
@@ -67,8 +62,10 @@ export function ConversationComposer({
                     <button type="button" className="ttm-btn-secondary" title={reply.title || `${reply.set}.${reply.label}`} disabled={!canPlay || state.isGenerating || state.helperGenerationCount > 0} onClick={() => void runUiAction('执行快捷回复', () => commandCompatibilityRuntime('quickReply', [reply.set, reply.id], true), {})}>{reply.label || reply.title || '快捷回复'}</button>
                     {reply.menu.length > 0 && <QuickReplyMenu items={reply.menu} disabled={!canPlay || state.isGenerating || state.helperGenerationCount > 0} onExecute={path => void runUiAction('执行快捷回复菜单', () => commandCompatibilityRuntime('quickReplyContext', [reply.set, reply.id, path], true), {})} />}
                 </span>)}
-                </div>
-            </section>}
+            </div>}
+            <div id="ttm-composer-tools" className="ttm-composer-tools" data-ti-shell="composer-controls" data-ti-part="more-panel" hidden={!toolsOpen}>
+            {!isFree && extensionMenu.length > 0 && <label className="ttm-btn-secondary"><input type="checkbox" checked={extensionFloors}
+                onChange={event => setExtensionFloors(event.target.checked)} />楼层扩展</label>}
             <div className="ttm-composer-quickbar" data-ti-area="more">{shellParts('more')}</div>
             {!isFree && toolsOpen && canPlay && <div className="ttm-composer-quickbar ttm-native-composer-actions"><PluginButtons onOpen={() => setToolsOpen(false)} /></div>}
 

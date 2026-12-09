@@ -1,17 +1,26 @@
 import type { ChatMessageNode } from '../types';
 import { normalizeMvuVariables } from '../pipeline/mvu-data';
 import { swipeId } from '../store/chat-tree';
-import { routeExtra } from './baibai-route';
+import { baibaiLeaf, routeExtra } from './baibai-route';
+import { routeMessageKey, routeMessages } from '../store/route-message-data';
 
 // Author extras have their own per-swipe table. Internal branch state must survive
 // setChatMessages({ extra: ... }) and must not leak through getChatMessages().extra.
 export const internalKeys = new Set(['swipeVariables', 'chatVariables', 'timedStates', 'swipeHostMetadata', 'tipsy_host_illustrations', 'swipeChatVariables', 'swipeTimedStates',
     'templateState', 'swipeTemplateStates', 'helperSwipeInfo', 'helperTopLevel', 'tipsy_template_render', 'tipsy_template_source', 'tipsy_generation_incomplete',
     'tipsy_mvu_initialized', 'tipsy_mvu_initialization_pending', 'tipsy_template_variables_initialized', 'tipsy_generation_terminal', 'tipsy_metrics']);
-export function messageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
+function sourceExtra(node: ChatMessageNode, swipe: number) {
     const table = node.extra?.helperSwipeInfo as Record<string, Record<string, unknown>> | undefined;
     const original = node.swipes[swipe];
-    return structuredClone(routeExtra(node, table?.[swipe] ?? (typeof original === 'object' ? original.extra : undefined)
+    return table?.[swipe] ?? (typeof original === 'object' ? original.extra : undefined);
+}
+export function messageBaibaiLeafId(node: ChatMessageNode, metadata: Record<string, unknown>): string | undefined {
+    const swipe = node.activeSwipeIndex;
+    const extra = routeMessages(metadata)?.[routeMessageKey(node, swipe)]?.extra ?? sourceExtra(node, swipe) ?? node.extra ?? {};
+    return baibaiLeaf(extra, swipe)?.id;
+}
+export function messageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
+    return structuredClone(routeExtra(node, sourceExtra(node, swipe)
         ?? Object.fromEntries(Object.entries(node.extra ?? {}).filter(([key]) => !internalKeys.has(key))), metadata, swipe));
 }
 export function messageTopLevel(node: ChatMessageNode): Record<string, unknown> {

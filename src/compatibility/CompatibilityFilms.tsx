@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import type { MediaAction } from '../../packages/plugin-sdk/index.js';
 import { compatibilityOrigin } from '../core/native-runtime';
+import { recordDiagnostic } from '../core/diagnostics';
 import { saveExport } from '../core/platform-files';
 import { nativePluginStore, type InstalledPlugin } from '../plugins/native/catalog';
 import { latentFilm } from '../plugins/native/latent-film';
 import { loadMedia, mediaIdentity } from '../plugins/native/media';
 import { openPluginMessageCommand } from '../plugins/native/PluginCommands';
-import { dispatchMediaAction, projectMedia, resolveActiveStage, type MediaProjection } from '../plugins/native/reply-media';
+import { canDeleteFilm, currentMediaTake, dispatchMediaAction, projectMedia, type MediaProjection } from '../plugins/native/reply-media';
 import { FilmLightbox, StageLight } from '../plugins/native/ReplyMediaSlot';
 import { readingSwipeId } from '../shell/reading-bookmark';
 import { getActiveChatMessages, workspaceStore } from '../store/workspace-store';
@@ -29,9 +30,7 @@ export function CompatibilityFilms({
         [nodes, catalog, latent],
     );
     const filmToken = useMemo(() => crypto.randomUUID(), [session]);
-    const sentMediaIdsRef = useRef(new Set<string>());
     const inFlightMediaIdsRef = useRef(new Set<string>());
-    const mediaCacheRef = useRef(new Map<string, { blob: Blob; bytes: ArrayBuffer; mime: string; name: string }>());
     const activeSessionRef = useRef(session);
     const slotsRef = useRef(slots);
     slotsRef.current = slots;
@@ -43,9 +42,7 @@ export function CompatibilityFilms({
 
     useEffect(() => {
         activeSessionRef.current = session;
-        sentMediaIdsRef.current.clear();
         inFlightMediaIdsRef.current.clear();
-        mediaCacheRef.current.clear();
         setBusyKeys({});
         setFaults({});
         setLightboxKey('');
@@ -57,28 +54,8 @@ export function CompatibilityFilms({
     }, [frame, session]);
 
     const deliverMedia = useCallback(
-        (mediaId: string, plugin: InstalledPlugin, force = false) => {
+        (mediaId: string, plugin: InstalledPlugin) => {
             if (!mediaId) return;
-            const cached = mediaCacheRef.current.get(mediaId);
-            if (cached) {
-                if (force || !sentMediaIdsRef.current.has(mediaId)) {
-                    frame.current?.contentWindow?.postMessage(
-                        {
-                            kind: 'compat:film-media',
-                            session,
-                            mediaId,
-                            bytes: cached.bytes,
-                            mime: cached.mime,
-                            blob: cached.blob,
-                            name: cached.name,
-                        },
-                        compatibilityOrigin,
-                    );
-                    sentMediaIdsRef.current.add(mediaId);
-                }
-                return;
-            }
-            if (!force && sentMediaIdsRef.current.has(mediaId)) return;
             if (inFlightMediaIdsRef.current.has(mediaId)) return;
             inFlightMediaIdsRef.current.add(mediaId);
             const owner = mediaIdentity(plugin);
@@ -87,9 +64,7 @@ export function CompatibilityFilms({
                     const mime = /^image\/(?:png|jpeg|webp)$/.test(blob.type) ? blob.type : handle.mime;
                     if (!/^image\/(?:png|jpeg|webp)$/.test(mime)) return;
                     const bytes = await blob.arrayBuffer();
-                    const typedBlob = blob.type === mime ? blob : new Blob([bytes], { type: mime });
                     if (activeSessionRef.current !== session) return;
-                    mediaCacheRef.current.set(mediaId, { blob: typedBlob, bytes, mime, name: handle.name });
                     frame.current?.contentWindow?.postMessage(
                         {
                             kind: 'compat:film-media',
@@ -97,16 +72,13 @@ export function CompatibilityFilms({
                             mediaId,
                             bytes,
                             mime,
-                            blob: typedBlob,
                             name: handle.name,
                         },
                         compatibilityOrigin,
+                        [bytes],
                     );
-                    sentMediaIdsRef.current.add(mediaId);
                 })
-                .catch(() => {
-                    sentMediaIdsRef.current.delete(mediaId);
-                })
+                .catch(() => {})
                 .finally(() => {
                     inFlightMediaIdsRef.current.delete(mediaId);
                 });
@@ -118,12 +90,13 @@ export function CompatibilityFilms({
         const win = frame.current?.contentWindow;
         if (!win) return;
 
-        const payload: CompatFilmSlot[] = [...slots.values()].map(({ key, node, plugin, item }) => {
+        const payload: CompatFilmSlot[] = [...slots.values()].map(({ key, node, plugin, item, sceneGroup, waiting }) => {
             const takes = item.takes ?? [];
             const takeIndex = takes.length ? Math.min(item.activeTake ?? 0, takes.length - 1) : 0;
             const mediaId = takes[takeIndex]?.id;
             return {
                 key,
+                sceneGroup, list:plugin.settings.scene_stack_layout==='list', waiting,
                 message: node.id,
                 swipe: readingSwipeId(node),
                 anchor: item.anchor,
@@ -136,6 +109,7 @@ export function CompatibilityFilms({
                 takeIndex,
                 takeCount: takes.length,
                 canStage: plugin.grants.includes('ui.stage'),
+                canDelete: canDeleteFilm(plugin, item),
                 mediaId,
                 commandId: item.commandId,
                 actions: item.actions,
@@ -145,13 +119,7 @@ export function CompatibilityFilms({
         });
         win.postMessage({ kind: 'compat:film-slots', session, filmToken, slots: payload }, compatibilityOrigin);
 
-        for (const { plugin, item } of slots.values()) {
-            const takes = item.takes ?? [];
-            const takeIndex = takes.length ? Math.min(item.activeTake ?? 0, takes.length - 1) : 0;
-            const mediaId = takes[takeIndex]?.id;
-            if (mediaId) deliverMedia(mediaId, plugin);
-        }
-    }, [frame, slots, session, filmToken, busyKeys, faults, deliverMedia]);
+    }, [frame, slots, session, filmToken, busyKeys, faults]);
 
     useEffect(() => {
         const receive = (event: MessageEvent) => {
@@ -173,7 +141,7 @@ export function CompatibilityFilms({
                         const takes = slot.item.takes ?? [];
                         const idx = takes.length ? Math.min(slot.item.activeTake ?? 0, takes.length - 1) : 0;
                         if (takes[idx]?.id === rawId || takes.some((t) => t.id === rawId)) {
-                            deliverMedia(rawId, slot.plugin, true);
+                            deliverMedia(rawId, slot.plugin);
                             break;
                         }
                     }
@@ -197,7 +165,12 @@ export function CompatibilityFilms({
                 const commandId = typeof event.data.commandId === 'string' ? event.data.commandId : '';
                 if (!commandId) return;
                 try {
-                    openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node);
+                    const fromMedia = slot.plugin.manifest.commands?.some(command => command.id === commandId && command.replyMediaLabel);
+                    const take = currentMediaTake(slot.item);
+                    if (fromMedia && (!take || take.id !== event.data.mediaId || !slot.item.actions?.some(item => item.commandId === commandId))) {
+                        throw new Error('当前插图已改变，请重新打开菜单');
+                    }
+                    openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node, (fromMedia || commandId==='darkroom') && take ? { slotId: slot.item.slotId, id: take.id } : undefined);
                 } catch (error) {
                     const msg = error instanceof Error ? error.message : String(error);
                     setFaults((prev) => ({ ...prev, [key]: msg }));
@@ -212,8 +185,7 @@ export function CompatibilityFilms({
                 if (!mediaId) return;
                 setBusyKeys((prev) => ({ ...prev, [key]: true }));
                 const runSave = async () => {
-                    const cached = mediaCacheRef.current.get(mediaId);
-                    const loaded = cached ?? (await loadMedia(mediaIdentity(slot.plugin), mediaId).then(({ blob, handle }) => ({ blob, name: handle.name })));
+                    const loaded = await loadMedia(mediaIdentity(slot.plugin), mediaId).then(({ blob, handle }) => ({ blob, name: handle.name }));
                     if (!loaded) return;
                     const base = (loaded.name || slot.item.label || 'lumina-frame').replace(/[\\/:*?"<>|]/g, '-');
                     const ext = loaded.blob.type.split('/')[1] || 'webp';
@@ -233,7 +205,7 @@ export function CompatibilityFilms({
                 return;
             }
 
-            if (['previous', 'next', 'reroll', 'bookmark', 'stage', 'custom'].includes(action)) {
+            if (['previous', 'next', 'reroll', 'bookmark', 'stage', 'custom', 'delete'].includes(action)) {
                 const customId = typeof event.data.customId === 'string' ? event.data.customId : undefined;
                 setBusyKeys((prev) => ({ ...prev, [key]: true }));
                 setFaults((prev) => {
@@ -264,8 +236,29 @@ export function CompatibilityFilms({
         [frame, session, filmToken],
     );
 
-    const visibleIdx = visible ? nodes.findIndex((node) => node.id === visible) : -1;
-    const stage = resolveActiveStage(nodes, visibleIdx >= 0 ? visibleIdx : nodes.length - 1);
+    const stage = useMemo(() => {
+        const index = nodes.findIndex(node => node.id === visible);
+        const cues = new Map<string, MediaProjection>();
+        for (const slot of slots.values()) if (slot.cue && !cues.has(slot.node.id)) cues.set(slot.node.id, slot);
+        for (let floor = index < 0 ? nodes.length - 1 : index; floor >= 0 && cues.size; floor--) {
+            const cue = cues.get(nodes[floor].id); if (cue) return cue;
+        }
+    }, [nodes, slots, visible]);
+
+    useEffect(() => {
+        let mark = performance.now(), lastReport = -Infinity;
+        const reset = () => { mark = performance.now(); };
+        const timer = window.setInterval(() => {
+            const now = performance.now(), delay = now - mark - 1000;
+            if (!document.hidden && delay >= 1500 && now - lastReport >= 30000) {
+                lastReport = now;
+                recordDiagnostic('兼容', '阅读界面响应延迟', '进行中', {elapsedMs: Math.round(delay), detail: `插图槽位 ${slotsRef.current.size}；正在读取原图 ${inFlightMediaIdsRef.current.size}`});
+            }
+            mark = now;
+        }, 1000);
+        document.addEventListener('visibilitychange', reset);
+        return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', reset); };
+    }, []);
     const tint = showStage && stage?.cue?.overrideThemeWallpaper === true ? stage.cue.ambientTint : undefined;
 
     useEffect(() => {
@@ -280,7 +273,7 @@ export function CompatibilityFilms({
     return (
         <div className="ti-compat-films">
             {showStage && <StageLight slot={stage} />}
-            {lightboxSlot && <FilmLightbox slot={lightboxSlot} onClose={() => setLightboxKey('')} />}
+            {lightboxSlot && <FilmLightbox key={lightboxKey} slot={lightboxSlot} group={lightboxSlot.sceneGroup ? [...slots.values()].filter(slot=>slot.sceneGroup===lightboxSlot.sceneGroup) : undefined} onClose={() => setLightboxKey('')} />}
         </div>
     );
 }

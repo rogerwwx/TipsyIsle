@@ -3,6 +3,7 @@ import { ratio } from './image-protocol';
 
 export const tintSchema = z.string().regex(/^#[0-9a-f]{6}$/i);
 export const smallSurfaceId = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
+const mediaGroup = z.string().trim().max(64).optional();
 
 export const surfaceActionSchema = z.strictObject({
     id: smallSurfaceId,
@@ -20,6 +21,7 @@ const takeSchema = z.strictObject({
 });
 
 export const replyMediaItemSchema = z.strictObject({
+    group: mediaGroup,
     slotId: z.string().regex(/^[\w-]{1,80}$/),
     status: z.enum(['developing', 'ready', 'failed']),
     label: z.string().max(160),
@@ -45,6 +47,7 @@ export const replyMediaItemSchema = z.strictObject({
 });
 
 export const latentPreviewSchema = z.strictObject({
+    group: mediaGroup,
     slotId: z.string().regex(/^[\w-]{1,80}$/),
     status: z.enum(['developing', 'ready']).optional(),
     label: z.string().min(1).max(160),

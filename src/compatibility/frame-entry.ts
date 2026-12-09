@@ -4,6 +4,7 @@ import { createAvatarUrlCache } from './avatar-cache';
 import { storySpeakerName } from '../core/story-identity';
 import { formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
 import { appendRuntimeDiagnostic } from './runtime-diagnostics';
+import { copyHelperEntries } from './worldbook-copy';
 import { loadGallery, installGallery, galleryMarkup } from './gallery-runtime';
 import { StreamingView, mountAuthorLoading, authorFrameReadyEvent } from '../shell/streaming-view';
 import { preserveReadingAnchor, observeComponentSizes, rememberComponentSize } from '../shell/stream-layout';
@@ -19,6 +20,7 @@ import showdown from 'showdown';
 import DOMPurify from 'dompurify';
 import { jQueryFactory } from 'jquery/factory';
 import { applyMvuCommands, mvuPathParts, readMvuCommands, setMvuVariable } from '../pipeline/mvu-commands';
+import { MvuPatchFormatError } from '../pipeline/mvu-patch';
 import { normalizeMvuVariables, reconcileMvuVariables } from '../pipeline/mvu-data';
 import { mvuJsonValue } from '../pipeline/mvu-values';
 import { loadMvuInitialVariables, readMvuGreetingVariables } from '../pipeline/initial-variables';
@@ -34,7 +36,7 @@ import { hostHiddenKey, hostMessageHidden, messageExtra, messageTopLevel } from 
 import { routeMessageDataKey, routeMessageKey, routeMessages } from '../store/route-message-data';
 import { defaultTemplateFeatures, normalizeTemplateFeatures } from '../pipeline/template-features';
 import { ResidentTemplateHost } from './template-host';
-import { exposeScriptSurface, preserveScriptFrameMoves } from './script-surface';
+import { exposeScriptSurface, preserveScriptFrameMoves, usesLocalScriptDocument } from './script-surface';
 import type { TemplateRuntime } from '../pipeline/template-runtime';
 import { compileAuthorTemplate, templateSyntaxError } from '../pipeline/template-compiler';
 import { parseTemplateJSON, patchTemplateJSON } from '../pipeline/template-json';
@@ -227,6 +229,14 @@ let initialScripts: CardScript[] = [];
 let transaction: Record<string, any> | undefined;
 let transactionTarget: { message: any; swipe: number } | undefined;
 let transactionWrites: VariableWrite[] | undefined;
+function settlementMetrics() { return { backup: 0, copy: 0, diff: 0, rpc: 0, save: 0, prepareMs: 0, publishMs: 0, replyMs: 0, calls: 0, cachedReads: 0, cachedReadMs: 0, emptyUpdates: 0, emptyUpdateMs: 0, changedUpdates: 0, changedUpdateMs: 0, hostMs: 0, profiledWrites: 0, beforeWriteMs: 0, queueMs: 0, handlerMs: 0, writeTailMs: 0, snapshotMs: 0, floorsMs: 0, checked: 0, refreshed: 0, deltaMs: 0 }; }
+let settlementTiming: ReturnType<typeof settlementMetrics> | undefined;
+let settlementCommandId: number | undefined;
+function copyTimedEntries(entries: Record<string, any>[]) {
+    if (!settlementTiming) return copyHelperEntries(entries);
+    const start = performance.now();
+    try { return copyHelperEntries(entries); } finally { settlementTiming.copy += performance.now() - start; }
+}
 const scriptFailures = new Map<string, { name: string; message: string }>();
 class AuthorStartupError extends Error {}
 function assertAuthorScriptsReady() {
@@ -440,7 +450,7 @@ const promptManager = {
     },
     render: () => [],
 };
-const waiting = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
+const waiting = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout>; timing?: ReturnType<typeof settlementMetrics> }>();
 const writes = new Set<Promise<unknown>>();
 let writeFailure: unknown;
 const pendingVariableWrites = new Map<string, { value: Record<string, any>; option: HelperVariableOption; messageKey?: string; swipe?: number }>();
@@ -509,11 +519,15 @@ let readingFrame = 0;
 let lastReadingPosition = '';
 let restoringBookmark: ReadingBookmark | undefined;
 let bookmarkNeedsRestore = false;
+let readerActive = true;
+let followLatestLayout = false;
+let lastRead: { session: string; epoch: number | undefined; bookmark: ReadingBookmark } | undefined;
 let bookmarkReleaseTimer: ReturnType<typeof setTimeout> | undefined;
 history.scrollRestoration = 'manual';
 function stopRestoringBookmark() {
     clearTimeout(bookmarkReleaseTimer);
     restoringBookmark = undefined;
+    followLatestLayout = false;
 }
 function releaseBookmarkAfterLayout() {
     clearTimeout(bookmarkReleaseTimer);
@@ -564,7 +578,13 @@ function ensureHistoryGate(hiddenCount: number, anchorNodeId: string | undefined
     return historyGateEl;
 }
 function restoreReadingPosition() {
-    if (!showMessages || !window.innerHeight) return;
+    if (!showMessages || !readerActive || !window.innerHeight || !root.clientWidth) return;
+    if (followLatestLayout) {
+        const last = snapshot.messages.at(-1);
+        const element = last && rows.get(last.id)?.element;
+        if (element?.isConnected) window.scrollBy({ top: element.getBoundingClientRect().bottom - window.innerHeight, behavior: 'instant' });
+        return;
+    }
     if (!restoringBookmark && !bookmarkNeedsRestore) return;
     bookmarkNeedsRestore = false;
     if (restoringBookmark) {
@@ -593,10 +613,13 @@ function prepareReadingBookmark(value: unknown) {
 const readingLayoutObserver = new ResizeObserver(() => { if (initialized && !switchingSession) restoreReadingPosition(); });
 readingLayoutObserver.observe(root);
 trackReadingBookmark(window, () => {
-    if (!showMessages || !initialized || switchingSession || bookmarkNeedsRestore || restoringBookmark || !window.innerHeight) return;
+    if (!showMessages || !readerActive || !initialized || switchingSession || bookmarkNeedsRestore || restoringBookmark || !window.innerHeight || !root.clientWidth) return;
     const messages = snapshot.messages;
     return captureReadingBookmark(0, messages.length, index => rows.get(messages[index].id)?.element);
-}, bookmark => outer.postMessage({ kind: 'compat:reading-bookmark', token, session: snapshot.session, bookmark }, '*'));
+}, bookmark => {
+    lastRead = { session: snapshot.session, epoch: snapshot.branchEpoch, bookmark };
+    outer.postMessage({ kind: 'compat:reading-bookmark', token, session: snapshot.session, bookmark }, '*');
+});
 function reportReplyPosition() {
     readingFrame = 0;
     const lastMessage = snapshot?.messages.at(-1);
@@ -768,6 +791,9 @@ function diagnostic(name: string, error: unknown, scriptId = '', level: 'error' 
 }
 function request(method: string, params: Record<string, any> = {}, timeoutMs = 30000): Promise<any> {
     if (residentTemplates.failure) return Promise.reject(residentTemplates.failure);
+    const timing = (method === 'worldbook.read' || method === 'worldbook.update') && settlementTiming;
+    const start = timing ? performance.now() : 0;
+    if (timing) timing.calls++;
     // Worldbook RPCs persist independently of the staged MVU variable result.
     // Render/event callbacks may await them during settlement; do not reject or
     // defer them behind the transaction that is awaiting those same callbacks.
@@ -775,10 +801,18 @@ function request(method: string, params: Record<string, any> = {}, timeoutMs = 3
     startupStage(`等待宿主接口：${method}`);
     const response = new Promise((resolve, reject) => {
         const timer = setTimeout(() => { waiting.delete(id); reject(new Error(`宿主接口超时：${method}`)); }, timeoutMs);
-        waiting.set(id, { resolve, reject, timer });
-        outer.postMessage({ kind: 'compat:request', token, session: snapshot?.session, branchEpoch: snapshot?.branchEpoch ?? 0, id, method, params }, '*');
+        waiting.set(id, { resolve: timing ? (result: any) => {
+            const elapsed = performance.now() - start;
+            if (method === 'worldbook.read' && !result?.entries) { timing.cachedReads++; timing.cachedReadMs += elapsed; }
+            if (method === 'worldbook.update') {
+                if (params.changes?.length === 0) { timing.emptyUpdates++; timing.emptyUpdateMs += elapsed; }
+                else { timing.changedUpdates++; timing.changedUpdateMs += elapsed; }
+            }
+            resolve(result);
+        } : resolve, reject, timer, timing: timing || undefined });
+        outer.postMessage({ kind: 'compat:request', token, session: snapshot?.session, branchEpoch: snapshot?.branchEpoch ?? 0, id, method, params, settleId: settlementCommandId, measureBook: !!timing }, '*');
     });
-    return response;
+    return timing ? response.finally(() => { timing.rpc += performance.now() - start; }) : response;
 }
 function track<T>(promise: Promise<T>): Promise<T> {
     writes.add(promise);
@@ -1967,7 +2001,7 @@ const helper: Record<string, any> = {
     getChatWorldbookName: (chat = 'current') => { if (chat !== 'current') throw new Error('目前仅支持当前聊天世界书'); return snapshot.worldbookBindings.chat; },
     rebindChatWorldbook: (chat: string, name: string) => track(request('worldbook.bindChat', { chat, name })),
     getOrCreateChatWorldbook: (chat: string, name?: string) => track(request('worldbook.getOrCreateChat', { chat, name })),
-    getWorldbook: async (name: string) => structuredClone((await readHelperWorldbook(name)).entries),
+    getWorldbook: async (name: string) => copyTimedEntries((await readHelperWorldbook(name)).entries),
     createWorldbook: (name: string, entries: any[] = []) => track(request('worldbook.create', { name, entries })),
     createOrReplaceWorldbook: (name: string, entries: any[] = [], options?: any) => track(request('worldbook.createOrReplace', { name, entries, options })),
     deleteWorldbook: (name: string) => track(request('worldbook.delete', { name })),
@@ -1975,23 +2009,30 @@ const helper: Record<string, any> = {
     updateWorldbookWith: async (name: string, fn: any, options?: any) => {
         if (typeof fn !== 'function') throw new Error('世界书 updater 必须是函数');
         const { entries, version } = await readHelperWorldbook(name);
-        const next = await fn(structuredClone(entries));
+        const next = await fn(copyTimedEntries(entries));
         if (!Array.isArray(next) || next.length !== entries.length || next.some((entry, index) => entry?.uid !== entries[index].uid)) {
             const result = await track(request('worldbook.replace', { name, entries: next, options, version }));
             helperWorldbookCache.delete(name);
             return result;
         }
+        const timing = settlementTiming, start = timing ? performance.now() : 0;
         const changes = next.flatMap((entry, index) => {
             const previous = entries[index];
             const fields = Object.fromEntries(Object.entries(entry).filter(([key, value]) => !Object.hasOwn(previous, key) || !_.isEqual(value, previous[key])));
             const removed = Object.keys(previous).filter(key => !Object.hasOwn(entry, key));
             return Object.keys(fields).length || removed.length ? [{ index, uid: entry.uid, fields, removed }] : [];
         });
+        if (timing) timing.diff += performance.now() - start;
         const result = await track(request('worldbook.update', { name, changes, options, version }));
+        if (timing) {
+            timing.save += result.saveMs ?? 0;
+            for (const key of ['prepareMs', 'publishMs', 'replyMs'] as const) timing[key] += result[key] ?? 0;
+        }
+        if (result.version === version && !result.changes.length) return copyTimedEntries(entries);
         const updated = [...entries];
         for (const change of result.changes) updated[change.index] = change.entry;
         helperWorldbookCache.set(name, { version: result.version, entries: updated });
-        return structuredClone(updated);
+        return copyTimedEntries(updated);
     },
     createWorldbookEntries: (name: string, entries: any[], options?: any) => track(request('worldbook.append', { name, entries, options })),
     deleteWorldbookEntries: async (name: string, predicate: any, options?: any) => {
@@ -2287,18 +2328,20 @@ function currentVariables(): Record<string, any> {
     return structuredClone(latest?.variables[latest.swipe_id] ?? metadata.variables);
 }
 async function settle(text: string, before: Record<string, any>, emitEnded: boolean, parseOnly = false,
-    target?: { message: any; swipe: number; initialize?: boolean; skipMessageUpdate?: boolean; inactiveOpening?: boolean }, strict = false, messageContent = text) {
+    target?: { message: any; swipe: number; initialize?: boolean; skipMessageUpdate?: boolean; inactiveOpening?: boolean }, strict = false, messageContent = text, reportFormatError = false) {
     if (transaction) throw new Error('MVU 结算期间不能递归执行另一轮结算');
     before = normalizeMvuVariables(before).variables;
     const next = structuredClone(before);
     transaction = next;
     transactionTarget = target ?? (chat.length ? { message: chat.at(-1), swipe: chat.at(-1).swipe_id } : undefined);
     transactionWrites = [];
+    const backupStart = performance.now();
     const previousMetadata = structuredClone(metadata.variables);
     const previousMessages = chat.map(m => structuredClone(m.variables));
     const previousScopes = structuredClone(snapshot.scopes);
     const previousScriptVariables = structuredClone(snapshot.scriptVariables);
     const previousExtensionVariables = structuredClone(snapshot.extensionVariables);
+    if (settlementTiming) settlementTiming.backup += performance.now() - backupStart;
     const latest = transactionTarget?.message;
     const originalSwipe = latest?.swipe_id;
     const replaceNext = (value: Record<string, any>) => {
@@ -2331,7 +2374,7 @@ async function settle(text: string, before: Record<string, any>, emitEnded: bool
         try {
             plan = readMvuCommands(processedText);
         } catch (error) {
-            if (hadMvuData || strict) throw error;
+            if (hadMvuData || strict || reportFormatError && error instanceof MvuPatchFormatError) throw error;
             diagnostic('MVU 变量解析', error, '', 'warning');
             plan = { commands: [], patches: new WeakMap() };
         }
@@ -2390,6 +2433,20 @@ async function settle(text: string, before: Record<string, any>, emitEnded: bool
         const deferred = deferredDeltas.take(); if (deferred) applyDelta(deferred);
     }
 }
+async function measureSettlement<T>(sent: boolean, run: () => Promise<T>) {
+    const start = performance.now(), metrics = settlementMetrics(), previous = settlementTiming;
+    settlementTiming = metrics;
+    let failed = true;
+    try {
+        const result = await run();
+        failed = false;
+        return { result, elapsedMs: Math.round(performance.now() - start), bookCalls: metrics.calls };
+    } finally {
+        settlementTiming = previous;
+        const elapsed = performance.now() - start;
+        if (elapsed >= 250) outer.postMessage({ kind: 'compat:settle-timing', token, sent, failed, metrics: { ...metrics, elapsed } }, '*');
+    }
+}
 async function settleSentMessage(floor: number): Promise<void> {
     const message = chat[floor];
     if (!message || message.is_system || message.role !== 'user') return;
@@ -2398,8 +2455,8 @@ async function settleSentMessage(floor: number): Promise<void> {
     if (!source.stat_data) return;
     const expected = { session: snapshot.session, id: message._id, swipe: message.swipe_id, content: message.mes };
     const before = { ...structuredClone(message.variables[message.swipe_id] ?? {}), ...structuredClone(source) };
-    const result = await settle(message.mes, before, true, false, { message, swipe: message.swipe_id, skipMessageUpdate: true });
-    await request('mvu.message.commit', { expected, result });
+    const { result, elapsedMs, bookCalls } = await measureSettlement(true, () => settle(message.mes, before, true, false, { message, swipe: message.swipe_id, skipMessageUpdate: true }));
+    await request('mvu.message.commit', { expected, result, sentTiming: { elapsedMs, bookCalls } });
 }
 async function settleExtensionMessage(floor: number): Promise<void> {
     // Author-owned generation may explicitly emit MESSAGE_RECEIVED with any public source.
@@ -2417,7 +2474,7 @@ async function settleExtensionMessage(floor: number): Promise<void> {
     const result = await settle(content, before, true, false, { message: current, swipe: expected.swipe });
     await request('mvu.message.commit', { expected, result });
 }
-function installApi(win: any, floor?: number, scriptId?: string) {
+function installApi(win: any, floor?: number, scriptId?: string, localScriptDocument = false) {
     installGallery(win);
     if (readingPresentation && win.document?.documentElement) applyReadingPresentation(readingPresentation, win.document);
     childDisposers.get(win)?.();
@@ -2584,7 +2641,7 @@ function installApi(win: any, floor?: number, scriptId?: string) {
         replaceCurrentMvuData: async (value: any) => { replaceVariables(value, { type: 'message', message_id: api.getCurrentMessageId() }); await flush(); },
     };
     if (win !== window) {
-        const jq = jQueryFactory(win);
+        const jq = scriptId && !localScriptDocument ? $ : jQueryFactory(win);
         const readyQueue: Array<(this: Document, jquery: any) => any> = [];
         let ready = false;
         const wrapper = (arg: any, ...rest: any[]) => {
@@ -2667,7 +2724,8 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     frame.id = script ? `TH-script--${script.name}--${script.id}` : `TH-message--${floor}--${[...children].filter(child => child.id.startsWith(`TH-message--${floor}--`)).length}`;
     frame.name = frame.id;
     if (!script) void emit(iframeEvents.MESSAGE_IFRAME_RENDER_STARTED, frame.id).catch(error => diagnostic('前端界面渲染开始', error));
-    const bootstrap = `<script>parent.__compatInstall(window,${floor ?? 'undefined'},${safeJson(script?.id ?? '')});window.addEventListener('error',e=>{if(!e.error&&/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications[.])$/.test(e.message)){console.warn(e.message);return;}__compatReport(e.error||[e.message,e.filename&&e.filename+':'+e.lineno+':'+e.colno].filter(Boolean).join('\\n'));parent.__compatScriptDone(${safeJson(id)},e.message||'脚本加载失败');});window.addEventListener('unhandledrejection',e=>{__compatReport(e.reason);parent.__compatScriptDone(${safeJson(id)},String(e.reason));});<\/script>`;
+    const localScriptDocument = !!script && usesLocalScriptDocument(script.content);
+    const bootstrap = `<script>parent.__compatInstall(window,${floor ?? 'undefined'},${safeJson(script?.id ?? '')},${localScriptDocument});window.addEventListener('error',e=>{if(!e.error&&/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications[.])$/.test(e.message)){console.warn(e.message);return;}__compatReport(e.error||[e.message,e.filename&&e.filename+':'+e.lineno+':'+e.colno].filter(Boolean).join('\\n'));parent.__compatScriptDone(${safeJson(id)},e.message||'脚本加载失败');});window.addEventListener('unhandledrejection',e=>{__compatReport(e.reason);parent.__compatScriptDone(${safeJson(id)},String(e.reason));});<\/script>`;
     // Vue's DOM renderer captures document at load time. Only inject Vue into
     // script frames or message HTML that actually uses Vue syntax, and skip the
     // popover polyfill when the host WebView already provides native Popover API.
@@ -2694,8 +2752,7 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
         if (!frame.getAttribute('srcdoc') || !currentDocument || readyDocument === currentDocument) return;
         readyDocument = currentDocument;
         loadedMessageFrames.add(frame);
-        films.sync();
-        requestAnimationFrame(() => films.sync());
+        if (!script) films.scheduleSync();
         scheduleReadingPosition();
         if (readingPresentation && frame.contentDocument) applyReadingPresentation(readingPresentation, frame.contentDocument);
         if (!script) void emit(iframeEvents.MESSAGE_IFRAME_RENDER_ENDED, frame.id).catch(error => diagnostic('前端界面渲染完成', error));
@@ -2988,6 +3045,7 @@ function renderMessages(previous?: CompatSnapshot) {
         }
         if (old && old.rawSig === rawSig && old.swipe === node.activeSwipeIndex && old.incomplete === incomplete && old.identity === identity && old.avatar === avatar && old.inRenderWindow === inRenderWindow) continue;
         const buildHeader = (targetEl: HTMLElement) => {
+            const currentNode = () => snapshot.messages[index]?.id === node.id ? snapshot.messages[index] : snapshot.messages.find(message => message.id === node.id);
             const header = document.createElement('header');
             const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
             const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = speakerName.slice(0, 1);
@@ -3041,7 +3099,7 @@ function renderMessages(previous?: CompatSnapshot) {
                 toolbar.append(swipes);
             }
             button('复制', () => request('ui.copy', { text: chat[node.floor]?.mes ?? node.content }));
-            button('修改', () => request('chat.edit', { id: node.id }), () => snapshot.generating || !!snapshot.messages.find(m => m.id === node.id)?.extra?.tipsy_generation_incomplete);
+            button('修改', () => request('chat.edit', { id: node.id }), () => snapshot.generating || !!currentNode()?.extra?.tipsy_generation_incomplete);
             if (canRetry) button('从这里重新选择', () => request('story.retry', { id: node.id }), () => snapshot.generating);
             if (node.role === 'assistant' && !incomplete) {
                 const illustration = button('本楼配图', () => request('extension.illustration.open', { id: node.id }));
@@ -3050,7 +3108,7 @@ function renderMessages(previous?: CompatSnapshot) {
             }
             if (node.isHidden) { const notice = document.createElement('small'); notice.textContent = '已从模型上下文隐藏'; actions.append(notice); }
             const plugins = button('本楼插件', () => {
-                const current = snapshot.messages.find(message => message.id === node.id);
+                const current = currentNode();
                 if (current) return request('nativePlugins.message', { id: current.id, swipe: swipeId(current), updatedAt: current.updatedAt });
             }, () => snapshot.generating);
             const updatePlugins = () => {
@@ -3628,14 +3686,16 @@ window.addEventListener('message', event => {
         lastReadingPosition = ''; scheduleReadingPosition(); return;
     }
     if (data.kind === 'compat:reading-jump' && data.session === snapshot?.session) {
-        if (snapshot.generating) return;
         const behavior: ScrollBehavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
         if (data.mode === 'latest-bottom') {
             stopRestoringBookmark();
-            window.scrollTo({ top: document.documentElement.scrollHeight, behavior });
+            bookmarkNeedsRestore = false;
+            followLatestLayout = true;
+            restoreReadingPosition();
             scheduleReadingPosition();
             return;
         }
+        if (snapshot.generating) return;
         if (typeof data.replyId === 'string') {
             const targetNode = snapshotMessageById.get(data.replyId);
             if (targetNode && !rows.has(targetNode.id) && ensureFloorInDomWindow(targetNode.floor)) {
@@ -3676,12 +3736,20 @@ window.addEventListener('message', event => {
         return;
     }
     if (data.kind === 'compat:view') {
+        if (initialized && snapshot && data.session !== snapshot.session) return;
         const wasVisible = showMessages;
+        const wasReading = readerActive;
+        readerActive = data.readingActive !== false;
         showMessages = data.visible === true;
         if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); historyGateEl?.remove(); expandedHistorySlots.length = 0; }
         else if (!wasVisible && initialized && !switchingSession && data.session === snapshot?.session) {
             prepareReadingBookmark(data.readingBookmark);
             renderMessages();
+        }
+        else if (readerActive && !wasReading && showMessages && initialized && !switchingSession) {
+            if (!followLatestLayout) prepareReadingBookmark(lastRead?.session === snapshot.session && lastRead.epoch === snapshot.branchEpoch ? lastRead.bookmark : data.readingBookmark);
+            restoreReadingPosition();
+            scheduleReadingPosition();
         }
         checkExtensionOverlay();
         return;
@@ -3825,6 +3893,15 @@ window.addEventListener('message', event => {
             deferredDeltas.clear();
             prepareReadingBookmark(undefined);
             synchronizeTemplateScopes();
+        }
+        if (job.timing && Number.isFinite(data.bookHostMs)) job.timing.hostMs += data.bookHostMs;
+        if (job.timing && data.bookDispatch && Number.isFinite(data.result?.handlerMs) && Number.isFinite(data.result?.queueMs)) {
+            const timing = job.timing, { beforeWriteMs, writeMs, snapshotMs } = data.bookDispatch;
+            timing.profiledWrites++;
+            timing.beforeWriteMs += beforeWriteMs; timing.snapshotMs += snapshotMs;
+            for (const key of ['floorsMs', 'checked', 'refreshed', 'deltaMs'] as const) timing[key] += data.bookDispatch[key];
+            timing.queueMs += data.result.queueMs; timing.handlerMs += data.result.handlerMs;
+            timing.writeTailMs += Math.max(0, writeMs - data.result.queueMs - data.result.handlerMs);
         }
         if (data.delta) { if (!transaction) applyDelta(data.delta); else deferredDeltas.push(data.delta); }
         if (data.error) job.reject(Object.assign(new Error(data.error), { name: data.errorName ?? 'Error' })); else job.resolve(data.result);
@@ -3978,13 +4055,19 @@ window.addEventListener('message', event => {
                 result.spresetDeletedReasoningEffort = out.deletedReasoningEffort;
             } else if (data.command === 'refreshRouteMemory') {
                 if (baibaiRunning()) await emit(events.CHAT_CHANGED, snapshot.session);
-            } else if (data.command === 'settle') result = await settle(data.args[0], data.args[1], true, false, undefined, data.args[2]?.strict === true, data.args[2]?.messageContent);
+            } else if (data.command === 'settle') {
+                settlementCommandId = data.id;
+                outer.postMessage({ kind: 'compat:settle-start', token: replyToken, id: data.id }, '*');
+                try { result = (await measureSettlement(false, () => settle(data.args[0], data.args[1], true, false, undefined, data.args[2]?.strict === true, data.args[2]?.messageContent, data.args[2]?.reportFormatError === true))).result; }
+                finally { settlementCommandId = undefined; }
+            }
             else if (data.command === 'diagnostics') result.diagnostics = diagnostics;
             else throw new Error(`未实现的兼容运行命令：${data.command}`);
             outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, result }, '*');
         } catch (error) {
-            diagnostic(data.command, error);
-            outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id, error: error instanceof Error ? error.message : String(error) }, '*');
+            if (!(data.command === 'settle' && error instanceof MvuPatchFormatError && data.args[2]?.reportFormatError === true)) diagnostic(data.command, error);
+            outer.postMessage({ kind: 'compat:result', token: replyToken, id: data.id,
+                error: error instanceof Error ? error.message : String(error), errorName: error instanceof MvuPatchFormatError ? error.name : undefined }, '*');
         } finally {
             const deferred = deferredDeltas.take(); if (deferred) applyDelta(deferred);
         }

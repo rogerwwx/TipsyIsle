@@ -1,4 +1,5 @@
-import type { AssembledPromptResult, ChatMessageNode, NormalizedCharacterCard, NormalizedLorebook, VariableScopeLevel } from '../types';
+import type { AssembledPromptResult, ChatMessageNode, NormalizedCharacterCard, VariableScopeLevel } from '../types';
+import type { InitialVariableBook } from '../pipeline/initial-variables';
 
 export interface CardScript { id: string; name: string; version?: string; info: string; content: string; enabled: boolean; data: Record<string, unknown>; buttons: Array<{ name: string; visible?: boolean }> }
 export interface CompatibilityLoadReport {
@@ -28,7 +29,7 @@ export interface CompatSnapshot {
     assembledMessages: import('../types').AssembledChatMessage[];
     messages: Array<ChatMessageNode & { routeCount?: number; formatted?: string; templatePending?: boolean; streamStatus?: string; streamPreview?: import('../pipeline/streaming-message').MessageStreamPreview; componentTargets?: Array<{ key: string; selector: string }>; variables: Record<string, unknown> }>;
     scopes: Record<VariableScopeLevel, Record<string, unknown>>;
-    worldbooks: NormalizedLorebook[];
+    worldbooks: InitialVariableBook[];
     worldbookBindings: WorldbookBindingsSnapshot;
     worldinfoSettings: import('./worldbook-host').ReturnWorldinfoSettings;
     scriptVariables: Record<string, Record<string, unknown>>;
@@ -108,9 +109,10 @@ export interface RuntimeResult { pipe?: string; variables?: Record<string, unkno
     spresetRequest?: Record<string, unknown>; spresetOutputPreprocessing?: import('./spreset-config').SPresetOutputPreprocessing; spresetApplied?: boolean; spresetDeletedReasoningEffort?: boolean }
 export interface CompatibilityHost {
     session(): string;
-    snapshot(): CompatSnapshot;
+    branchEpoch?(): number;
+    snapshot(timing?: { floorsMs: number; checked: number; refreshed: number }): CompatSnapshot;
     scripts(): CardScript[];
-    request(method: string, params: Record<string, any>): unknown | Promise<unknown>;
+    request(method: string, params: Record<string, any>, signal?: AbortSignal): unknown | Promise<unknown>;
     diagnostic(diagnostic: RuntimeDiagnostic): void;
 }
 

@@ -1,5 +1,6 @@
 import { isPromptMode, vmLimits, type VmJob, type VmRequest, type VmResponse } from './vm-protocol';
 import { PluginApiError } from './errors';
+import { backgroundJobConcurrency } from './jobs';
 
 interface Task {
     job: VmJob;
@@ -10,8 +11,8 @@ interface Task {
     cancel(): void;
     slot?: Slot;
 }
-type Lane = 'main' | 'migration' | 'service' | 'prompt' | 'job';
-const laneFor = (job: VmJob): Lane => job.mode === 'job' ? 'job' : job.mode === 'migrate' ? 'migration' : job.mode === 'service' ? 'service' : isPromptMode(job.mode) || job.mode === 'tool' ? 'prompt' : 'main';
+type Lane = 'main' | 'migration' | 'service' | 'prompt' | 'job' | 'profile' | 'tdbHook';
+const laneFor = (job: VmJob): Lane => job.mode === 'tdbHook' ? 'tdbHook' : job.mode === 'indexReferences' || job.mode === 'personaImage' ? 'profile' : job.mode === 'job' ? 'job' : job.mode === 'migrate' ? 'migration' : job.mode === 'service' ? 'service' : isPromptMode(job.mode) || job.mode === 'tool' ? 'prompt' : 'main';
 interface Slot { worker: Worker; lane: Lane; task?: Task; idle?: ReturnType<typeof setTimeout> }
 const slots = new Set<Slot>();
 const waiting: Task[] = [];
@@ -60,7 +61,7 @@ function spawn(lane: Lane) {
                 response = { kind: 'answer', id: data.id, value };
             } catch (error) {
                 response = { kind: 'answer', id: data.id, error: { code: error instanceof PluginApiError ? error.code : 'HOST_ERROR',
-                    message: errorText(error) || '插件接口调用失败' } };
+                    message: errorText(error) || '插件接口调用失败', tdb: error instanceof PluginApiError ? error.tdb : undefined } };
             }
             if (slot.task === task && !task.signal.aborted) worker.postMessage(response);
         })();
@@ -75,7 +76,8 @@ function drainLane(lane: Lane) {
         let slot = pool.find(slot => !slot.task);
         // Reserve capacity for an interactive action even while background listeners run.
         if (lane === 'main' && priority(waiting[index].job) === 2 && pool.filter(slot => slot.task && priority(slot.task.job) === 2).length >= poolSize - 1) return;
-        if (!slot && pool.length >= (lane === 'main' || lane === 'prompt' ? poolSize : 1)) return;
+        const capacity = lane === 'job' ? backgroundJobConcurrency : lane === 'main' || lane === 'prompt' ? poolSize : 1;
+        if (!slot && pool.length >= capacity) return;
         const [task] = waiting.splice(index, 1);
         try {
             slot ??= spawn(lane);
@@ -90,7 +92,7 @@ function drainLane(lane: Lane) {
 }
 function drain() {
     // A storage RPC can need a migration while its calling VM is still resident.
-    drainLane('migration'); drainLane('service'); drainLane('prompt'); drainLane('main'); drainLane('job');
+    drainLane('tdbHook'); drainLane('migration'); drainLane('service'); drainLane('prompt'); drainLane('main'); drainLane('job'); drainLane('profile');
 }
 export function callVm(job: VmJob, signal: AbortSignal, rpc: Task['rpc'] = async () => { throw new Error('此阶段没有宿主接口'); }): Promise<unknown> {
     signal.throwIfAborted();

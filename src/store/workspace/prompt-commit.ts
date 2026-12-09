@@ -1,5 +1,5 @@
 import { claimPromptTemplateTask, finishPromptTemplateTask } from '../../pipeline/pipeline-worker-client';
-import { scopedVariableStore, getScopedVariables, insertOrAssignScopedVariables, deleteScopedVariableKey } from '../scoped-variable-store';
+import { scopedVariableStore, readScopedVariables, insertOrAssignScopedVariables, deleteScopedVariableKey } from '../scoped-variable-store';
 import { normalizeMvuVariableMap } from '../../pipeline/mvu-data';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
 import type { AssembledPromptResult, ChatMessageNode } from '../../types';
@@ -8,7 +8,7 @@ import { enqueuePersistentOperation } from '../persistence';
 import { normalizeTemplateFeatures } from '../../pipeline/template-features';
 import { workspaceStore } from './state';
 import { getActiveLorebooks, getCharacterWorldbooks, getActiveCharacter, getAvailableWorldbooks, getWorldbookGroups } from './library';
-import { createPromptAssemblyInput, TemplateInputChangedError } from './prompt';
+import { currentPreparationKey, TemplateInputChangedError } from './prompt';
 import { persistWorkspace, commitWorkspaceMutation } from './storage';
 import { getActiveChatMessages } from './queries';
 import { captureMessageSnapshot } from './branches';
@@ -23,7 +23,7 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
     if (assembled.templateMessageContent !== undefined && (typeof assembled.templateMessageContent !== 'string' || !contentTask || contentTask.dryRun)) throw new Error('模板原文改写必须来自有效的首次渲染任务');
     const changedContent = assembled.templateMessageContent !== undefined && contentTask;
     if (expected) {
-        if (expected.templatePreparationKey && createPromptAssemblyInput([], false).templatePreparationKey !== expected.templatePreparationKey) throw new TemplateInputChangedError('模板执行期间角色、预设、快捷回复或世界书已改变，请重试操作');
+        if (expected.templatePreparationKey && currentPreparationKey() !== expected.templatePreparationKey) throw new TemplateInputChangedError('模板执行期间角色、预设、快捷回复或世界书已改变，请重试操作');
         if (!same(normalizeTemplateFeatures(readExtensionVariables(scopedVariableStore.getState().extension, 'EjsTemplate')), normalizeTemplateFeatures(expected.templateFeatures))) throw new TemplateInputChangedError('模板执行期间插件设置已改变，请重试操作');
         if (!same(state.templateInjections, expected.templateInjections ?? [])) throw new TemplateInputChangedError('模板执行期间注入状态已变化，请重试操作');
         if (!same(state.templateActivations, expected.templateActivations ?? [])) throw new TemplateInputChangedError('模板执行期间世界书动态激活状态已变化，请重试操作');
@@ -36,17 +36,19 @@ export function commitPromptVariableChanges(assembled: AssembledPromptResult, ex
                     || (!allowInPlaceGenerationContent && node.content !== before.content)
                     || node.role !== before.role || node.speakerName !== before.speakerName || Boolean(node.isHidden) !== Boolean(before.isHidden);
             })) throw new TemplateInputChangedError('模板执行期间角色、预设、消息或分支已改变，请重试生成');
-        if (!same(getActiveLorebooks(state), expected.lorebooks) || expected.lorebookCatalog && !same(getAvailableWorldbooks(state), expected.lorebookCatalog) ||
+        const activeBooks = getActiveLorebooks(state), availableBooks = getAvailableWorldbooks(state);
+        const sameItems = (left: typeof activeBooks, right: typeof activeBooks) => left === right || left.length === right.length && left.every((book, index) => book === right[index]);
+        if (!same(activeBooks, expected.lorebooks) || expected.lorebookCatalog && !(sameItems(activeBooks, availableBooks) && sameItems(expected.lorebooks, expected.lorebookCatalog)) && !same(availableBooks, expected.lorebookCatalog) ||
             expected.characterWorldbooks && !same(getCharacterWorldbooks(getActiveCharacter(state), state), expected.characterWorldbooks) ||
             expected.worldbookGroups && !same(getWorldbookGroups(state), expected.worldbookGroups)) {
             throw new TemplateInputChangedError('模板执行期间世界书内容或绑定已改变，请重试生成');
         }
         for (const [scope, changes, before] of [['chat', assembled.variableChanges, expected.initialLocalVariables], ['global', assembled.globalVariableChanges, expected.initialGlobalVariables]] as const) {
-            const current = getScopedVariables(scope, { chatId: state.activeChatId });
+            const current = readScopedVariables(scope, { chatId: state.activeChatId });
             if (Object.keys(changes).some(key => !same(current[key], before?.[key]))) throw new TemplateInputChangedError('模板执行期间变量已被其他操作修改，请重试生成');
         }
         for (const messageId of Object.keys(assembled.messageVariableChanges ?? {})) {
-            if (!same(getScopedVariables('message', { messageId }), expected.initialMessageVariables?.[messageId] ?? {})) throw new TemplateInputChangedError('模板执行期间消息变量已被其他操作修改，请重试生成');
+            if (!same(readScopedVariables('message', { messageId }), expected.initialMessageVariables?.[messageId] ?? {})) throw new TemplateInputChangedError('模板执行期间消息变量已被其他操作修改，请重试生成');
         }
         for (const [messageId, swipes] of Object.entries(assembled.messageSwipeVariableChanges ?? {})) {
             const current = path.find(node => node.id === messageId);

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tipsy-local-network-permission"
+description = "Enables the tipsy_local_network_permission command without any pre-configured scope."
+commands.allow = ["tipsy_local_network_permission"]
+
+[[permission]]
+identifier = "deny-tipsy-local-network-permission"
+description = "Denies the tipsy_local_network_permission command without any pre-configured scope."
+commands.deny = ["tipsy_local_network_permission"]

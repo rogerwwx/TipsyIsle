@@ -2,6 +2,7 @@
 node_modules/
 .pnpm-store/
 /.runtime/
+/examples/plugins/lumina-director/
 
 # Build outputs and release packages
 /dist/

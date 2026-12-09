@@ -281,6 +281,8 @@ export interface ChatMessageNode {
     branchBases?: Record<string, import('./store/branch-state').BranchState>;
     branchStates?: Record<string, import('./store/branch-state').BranchState>;
     nativePluginReplies?: import('./plugins/native/storage').SwipePluginBuckets;
+    luminaDirections?: Record<string, import('./plugins/native/attachment-record').LegacyDirectionRecord>;
+    nativeAttachments?: Record<string,Record<string,import('./plugins/native/attachment-record').AttachmentRecord>>;
     nativePluginOpeningRoutes?: import('./plugins/native/storage').SwipePluginBuckets;
     /** Stable IDs preserved when a route root is replaced or a historical edit forks. */
     nativeRouteAnchors?: Record<string, string>;

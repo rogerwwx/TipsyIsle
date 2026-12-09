@@ -15,7 +15,7 @@ export function openingPluginConflict(first: ArchivedChat, second: ArchivedChat)
     const key = swipeId(node);
     const route = opening.continuation?.nativePluginRoute ?? node.nativePluginOpeningRoutes?.[key];
     const peerRoute = other?.nativePluginOpeningRoutes?.[key] ?? (peer.messages.length === 1 ? peer.continuation?.nativePluginRoute : undefined);
-    return canonical([route ?? {}, node.nativePluginReplies ?? {}]) !== canonical([peerRoute ?? {}, other?.nativePluginReplies ?? {}]);
+    return canonical([route ?? {}, node.nativePluginReplies ?? {}, node.nativeAttachments??{}]) !== canonical([peerRoute ?? {}, other?.nativePluginReplies ?? {},other?.nativeAttachments??{}]);
 }
 
 /** Call only after author-visible data is known to match. Keep unchanged nodes
@@ -37,11 +37,13 @@ export function carryNativePluginState(local: ArchivedChat['messages'], remote: 
         if (node === peer) return node;
         const branchStates = points(node.branchStates, peer.branchStates), branchBases = points(node.branchBases, peer.branchBases);
         const repliesMatch = canonical(node.nativePluginReplies) === canonical(peer.nativePluginReplies);
+        const attachmentsMatch=canonical(node.nativeAttachments)===canonical(peer.nativeAttachments);
         const openingsMatch = canonical(node.nativePluginOpeningRoutes) === canonical(peer.nativePluginOpeningRoutes);
         const anchorsMatch = canonical(node.nativeRouteAnchors) === canonical(peer.nativeRouteAnchors);
-        if (branchStates === node.branchStates && branchBases === node.branchBases && repliesMatch && openingsMatch && anchorsMatch) return node;
+        if (branchStates === node.branchStates && branchBases === node.branchBases && repliesMatch && attachmentsMatch && openingsMatch && anchorsMatch) return node;
         changed = true;
         return { ...node, branchStates, branchBases,
+            nativeAttachments:attachmentsMatch?node.nativeAttachments:peer.nativeAttachments,
             nativeRouteAnchors: anchorsMatch ? node.nativeRouteAnchors : peer.nativeRouteAnchors,
             nativePluginReplies: repliesMatch ? node.nativePluginReplies : peer.nativePluginReplies,
             nativePluginOpeningRoutes: openingsMatch ? node.nativePluginOpeningRoutes : peer.nativePluginOpeningRoutes };

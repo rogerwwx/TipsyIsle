@@ -9,8 +9,8 @@ import { CompatibilityLoading } from './CompatibilityLoading';
 import { CompatibilityFilms } from './CompatibilityFilms';
 
 /** Separate origin: nested documents share APIs without accessing the application origin. */
-export function CompatibilityChat({ session, visible = true, extensionPanel = false, closeExtensionPanel, replyId, jumpRequest, jumpMode, onReadingActivity, onReplyPosition }: {
-    session: string; revision: unknown; visible?: boolean; extensionPanel?: boolean; closeExtensionPanel?: () => void;
+export function CompatibilityChat({ session, visible = true, readingActive = true, extensionPanel = false, closeExtensionPanel, replyId, jumpRequest, jumpMode, onReadingActivity, onReplyPosition }: {
+    session: string; revision: unknown; visible?: boolean; readingActive?: boolean; extensionPanel?: boolean; closeExtensionPanel?: () => void;
 } & ReadingNavigationProps) {
     const frame = useRef<HTMLIFrameElement>(null);
     const initialVisible = useRef(visible);
@@ -106,9 +106,9 @@ export function CompatibilityChat({ session, visible = true, extensionPanel = fa
     }, [session, epoch, failure, stopped]);
     // Workspace host batches snapshot publication. A React effect here used to
     // send a second snapshot for every streamed token and variable write.
-    const publishView = () => frame.current?.contentWindow?.postMessage({ kind: 'compat:view', visible, session,
+    const publishView = () => frame.current?.contentWindow?.postMessage({ kind: 'compat:view', visible, readingActive, session,
         readingBookmark: visible ? readReadingBookmark(session) : undefined }, compatibilityOrigin);
-    useEffect(publishView, [visible, session]);
+    useEffect(publishView, [visible, readingActive, session]);
     const panelOverlay = extensionPanel && !visible;
     const frameVisible = visible || extensionPanel || popupOpen;
     if (stopped) return null;

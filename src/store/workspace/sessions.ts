@@ -165,8 +165,8 @@ function tavernArchive(data: Extract<StoryImport, { kind: 'tavern' }>, card: Nor
     const messages = [...data.messages.slice(0, -1), { ...leaf, extra: { ...leaf.extra, chatVariables: variables, swipeChatVariables: { [leaf.activeSwipeIndex]: variables } } }];
     const extensions = data.quickReply ? { quickReplyV2: { chatConfigs: { [id]: data.quickReply } } } : {};
     return { id, characterId: card.id, messages, activeLeafId: leaf.id, timedStates: {}, syncLabel: '从酒馆导入',
-        importedFrom: data.fingerprint, continuation: { ...continuation, portable: true,
-            extensions, extensionKeys: [], chatMetadata: data.chatMetadata,
+        importedFrom: data.fingerprint, continuation: { ...continuation, portable: true, chatMetadata: data.chatMetadata,
+            extensions, extensionKeys: [],
             userName: continuation.persona?.name ?? (data.userName || continuation.userName), variables: { ...continuation.variables, global: {}, chat: { [id]: variables }, message: messageVariables } } };
 }
 

@@ -1,8 +1,19 @@
 import _ from 'lodash';
-import { findUpdateMarkupBlocks, scanUpdateMarkup } from './mvu-markup';
-import { mvuJsonValue, parseMvuStructuredValue } from './mvu-values';
+import JSON5 from 'json5';
+import { jsonrepair } from 'jsonrepair';
+import { parseDocument, visit } from 'yaml';
+import { findUpdateMarkupBlocks, mvuUpdateStart, scanUpdateMarkup } from './mvu-markup';
+import { mvuJsonValue } from './mvu-values';
 
 export type MvuPatch = { op: string; path: string; value?: unknown; from?: string };
+const patchFormatErrorName = 'MvuPatchFormatError';
+export class MvuPatchFormatError extends Error {
+    override name = patchFormatErrorName;
+}
+export const isMvuPatchFormatError = (error: unknown) => error instanceof Error && error.name === patchFormatErrorName;
+export function mvuPatchFormatError(error: unknown): MvuPatchFormatError {
+    return new MvuPatchFormatError(error instanceof Error ? error.message : String(error), { cause: error });
+}
 const own = (object: unknown, key: string) => Object.prototype.hasOwnProperty.call(object, key);
 export function mvuPointerParts(value: unknown): string[] {
     if (typeof value !== 'string' || (value !== '' && !value.startsWith('/'))) throw new Error('JSONPatch 路径必须是 JSON Pointer');
@@ -32,43 +43,113 @@ function arrayIndex(parent: any[], key: string, insert = false): number {
 export function readMvuPatches(text: string): MvuPatch[] {
     return readMvuPatchBlocks(text).flatMap(block => block.patches);
 }
-function normalizeMvuPatchBlock(rawText: string): MvuPatch[] {
-    const content = rawText.trim().replace(/^```(?:json5?|ya?ml)?\s*/i, '').replace(/\s*```$/, '').trim();
-    if (!content || /^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|#[^\r\n]*)*$/.test(content)) return [];
-    const parsed = parseMvuStructuredValue(rawText);
-    if (parsed === null || parsed === undefined) return [];
-    const value = mvuJsonValue(parsed);
-    if (Array.isArray(value)) {
-        if (value.length > 4096) throw new Error('JSONPatch 必须是操作数组（最多 4096 项）');
-        return value as MvuPatch[];
+const patchBody = (text: string) => text.trim().replace(/^```(?:json5?|ya?ml)?\s*/i, '').replace(/\s*```$/, '').trim();
+
+function parsePatchYaml(content: string): unknown {
+    const document = parseDocument(content);
+    if (document.errors.length) throw document.errors[0];
+    visit(document, { Scalar(_key, node) {
+        if (node.value === null && node.source === '') throw new Error('JSONPatch 包含未填写的值');
+    } });
+    return document.toJS({ maxAliasCount: 100 });
+}
+
+function repairPatchArray(content: string): unknown[] | undefined {
+    const token = /\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|./sy;
+    const stack: string[] = [], objects: unknown[] = [];
+    let start = 0, opened = false, closed = false, separator = false;
+    while (token.lastIndex < content.length) {
+        const match = token.exec(content)!;
+        const part = match[0];
+        if (/^\s|^\/\//.test(part) || part.startsWith('/*')) continue;
+        if (stack.length) {
+            if (part === '{' || part === '[') stack.push(part === '{' ? '}' : ']');
+            else if (part === '}' || part === ']') {
+                if (stack.pop() !== part) return;
+                if (!stack.length) {
+                    if (objects.length >= 4096) return;
+                    objects.push(mvuJsonValue(JSON5.parse(content.slice(start, token.lastIndex))));
+                    separator = false;
+                }
+            } else if (part === '"' || part === "'") return;
+            continue;
+        }
+        if (closed) return;
+        if (part === '[' && !opened && !objects.length) opened = true;
+        else if (part === '{') { start = match.index; stack.push('}'); }
+        else if (part === ',' && objects.length && !separator) separator = true;
+        else if (part === ']' && objects.length) closed = true;
+        else return;
     }
+    if (stack.length || !objects.length) return;
+    const repaired = JSON.parse(jsonrepair(content));
+    if (Array.isArray(repaired) && _.isEqual(repaired, objects)) return objects;
+}
+
+function normalizePatchValue(value: unknown): MvuPatch[] {
+    if (value === null || value === undefined) return [];
+    let patches: unknown[] | undefined = Array.isArray(value) ? value : undefined;
+    const isOperation = (entry: unknown): entry is MvuPatch => !!entry && typeof entry === 'object'
+        && 'op' in entry && typeof entry.op === 'string' && 'path' in entry && typeof entry.path === 'string';
     if (value && typeof value === 'object') {
         const record = value as Record<string, unknown>;
         if (!Object.keys(record).length) return [];
-        if (typeof record.op === 'string' && typeof record.path === 'string') return [record as MvuPatch];
+        if (isOperation(value)) return [value];
         for (const key of ['json_patch', 'patches', 'patch', 'operations']) {
             const nested = record[key];
-            if (Array.isArray(nested)) {
-                if (nested.length > 4096) throw new Error('JSONPatch 必须是操作数组（最多 4096 项）');
-                return nested as MvuPatch[];
-            }
+            if (Array.isArray(nested)) { patches = nested; break; }
+            if (isOperation(nested)) { patches = [nested]; break; }
         }
     }
+    if (patches && patches.length <= 4096) return patches as MvuPatch[];
     throw new Error('JSONPatch 必须是操作数组（最多 4096 项）');
 }
 
+export function readMvuPatchPayload(rawText: string, allowEmpty = true): { patches: MvuPatch[]; analysis: string } {
+    if (rawText.length > 4 * 1024 * 1024) throw new MvuPatchFormatError('JSONPatch 超过 4 MiB');
+    const content = patchBody(rawText);
+    if (allowEmpty && (!content || /^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|#[^\r\n]*)*$/.test(content))) return { patches: [], analysis: '' };
+    try {
+        try {
+            const start = content.replace(/^(?:\s|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|#[^\r\n]*)*/, '');
+            let parsed: unknown;
+            try { parsed = JSON5.parse(content); }
+            catch (error) {
+                if (/^[\[{]/.test(start) && !/^\s*```ya?ml\b/i.test(rawText)) throw error;
+                parsed = parsePatchYaml(content);
+            }
+            const value: unknown = mvuJsonValue(parsed);
+            if (!allowEmpty && (value == null || typeof value === 'object' && !Array.isArray(value) && !Object.keys(value).length)) {
+                throw new Error('没有找到 JSONPatch 操作数组');
+            }
+            const analysis = value && typeof value === 'object' && 'analysis' in value && typeof value.analysis === 'string' ? value.analysis : '';
+            return { patches: normalizePatchValue(value), analysis };
+        } catch (original) {
+            const repaired = repairPatchArray(content);
+            if (!repaired) throw original;
+            return { patches: normalizePatchValue(repaired), analysis: '' };
+        }
+    } catch (error) { throw mvuPatchFormatError(error); }
+}
+
 export function readMvuPatchBlocks(text: string): Array<{ start: number; patches: MvuPatch[] }> {
+    const start = mvuUpdateStart(text);
+    text = text.slice(start);
     const blocks = findUpdateMarkupBlocks(text, 'patch');
     const tokens = scanUpdateMarkup(text).tokens.filter(token => token.name === 'patch');
-    if (blocks.some(block => !block.closed) || tokens.length !== blocks.length * 2) throw new Error('JSONPatch 标签不完整');
+    if (blocks.some(block => !block.closed) || tokens.length !== blocks.length * 2
+        || blocks.some(block => !block.discarded) && findUpdateMarkupBlocks(text, 'update').some(update => !update.closed
+            && blocks.some(block => !block.discarded && block.start >= update.contentStart))) {
+        throw new MvuPatchFormatError('JSONPatch 或 UpdateVariable 标签不完整');
+    }
     const allPatches: MvuPatch[] = [];
     const result: Array<{ start: number; patches: MvuPatch[] }> = [];
     for (const block of blocks) {
         if (block.discarded) continue;
-        const patches = normalizeMvuPatchBlock(text.slice(block.contentStart, block.contentEnd));
+        const { patches } = readMvuPatchPayload(text.slice(block.contentStart, block.contentEnd));
         allPatches.push(...patches);
-        if (allPatches.length > 4096) throw new Error('单条消息的 JSONPatch 操作超过 4096 项');
-        result.push({ start: block.start, patches });
+        if (allPatches.length > 4096) throw new MvuPatchFormatError('单条消息的 JSONPatch 操作超过 4096 项');
+        result.push({ start: start + block.start, patches });
     }
     return result;
 }

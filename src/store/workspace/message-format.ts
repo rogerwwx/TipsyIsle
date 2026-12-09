@@ -6,29 +6,26 @@ import { workspaceStore } from './state';
 import { getActivePreset, getActiveCharacter } from './library';
 import { getActiveChatMessages } from './queries';
 
-export function formatMessageWithoutTemplate(node: ChatMessageNode): string {
+export function formatMessageWithoutTemplate(node: ChatMessageNode, onRenderMacro?: () => void): string {
     const state = workspaceStore.getState();
     const card = getActiveCharacter(state);
     const preset = getActivePreset(state);
-    const scopedMessage = getScopedVariables('message', { messageId: node.id });
-    const swipeMessage = (node.extra?.swipeVariables as Record<number, Record<string, unknown>> | undefined)?.[node.activeSwipeIndex];
-    const messageVariables = Object.keys(scopedMessage).length > 0 ? scopedMessage : swipeMessage ?? {};
+    const variableContext = { presetId: preset.id, characterId: card.id, chatId: state.activeChatId, messageId: node.id, floor: node.floor };
+    const scopes = () => {
+        const scopedMessage = getScopedVariables('message', variableContext);
+        const swipeMessage = (node.extra?.swipeVariables as Record<number, Record<string, unknown>> | undefined)?.[node.activeSwipeIndex];
+        return { global: getScopedVariables('global'), chat: getScopedVariables('chat', variableContext), message: Object.keys(scopedMessage).length ? scopedMessage : swipeMessage ?? {},
+            character: getScopedVariables('character', variableContext), preset: getScopedVariables('preset', variableContext) };
+    };
+    let merged: ReturnType<typeof resolveMergedVariables> | undefined, globals: ReturnType<typeof getScopedVariables> | undefined, scoped: ReturnType<typeof scopes> | undefined;
     const macroContext = {
+        onRenderMacro,
         userName: state.userName,
         charName: card.name,
-        variables: resolveMergedVariables({ presetId: preset.id, characterId: card.id, chatId: state.activeChatId, messageId: node.id, floor: node.floor }),
-        globalVariables: getScopedVariables('global'),
-        variableScopes: {
-            global: getScopedVariables('global'), chat: getScopedVariables('chat', { chatId: state.activeChatId }), message: messageVariables,
-            character: getScopedVariables('character', { characterId: card.id }), preset: getScopedVariables('preset', { presetId: preset.id }),
-        },
-        variableContext: {
-            presetId: preset.id,
-            characterId: card.id,
-            chatId: state.activeChatId,
-            messageId: node.id,
-            floor: node.floor,
-        },
+        get variables() { return merged ??= resolveMergedVariables(variableContext); },
+        get globalVariables() { return globals ??= getScopedVariables('global'); },
+        get variableScopes() { return scoped ??= scopes(); },
+        variableContext,
     };
     const macroExpanded = node.content.split(/(<%[\s\S]*?%>)/g).map(part => part.startsWith('<%') ? part : evaluateMacros(part, macroContext)).join('');
     const depth = Math.max(0, getActiveChatMessages(state).length - 1 - node.floor);

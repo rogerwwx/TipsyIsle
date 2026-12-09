@@ -75,12 +75,14 @@ function helperBook(book: NormalizedLorebook) {
     }
     return value;
 }
-export function requestWorldbook(method: string, params: Record<string, any>): Promise<unknown> {
+export function requestWorldbook(method: string, params: Record<string, any>, signal?: AbortSignal): Promise<unknown> {
     const session = workspaceStore.getState().activeChatId;
     const epoch = workspaceStore.getState().branchEpoch;
+    const queuedAt = method === 'worldbook.update' && params.changes?.length ? performance.now() : undefined;
     const run = requests.then(() => {
+        signal?.throwIfAborted();
         if (workspaceStore.getState().activeChatId !== session || workspaceStore.getState().branchEpoch !== epoch) throw new Error('世界书操作所属路线已切换');
-        return executeWorldbookRequest(method, params);
+        return executeWorldbookRequest(method, params, queuedAt);
     });
     requests = run.catch(() => {});
     return run;
@@ -89,7 +91,8 @@ function serializeNativeWorldbook(book: NormalizedLorebook) {
     return { ...serializeLorebook(book), entries: Object.fromEntries(book.entries.map(entry => [entry.uid, toNativeWorldbookEntry(entry)])) };
 }
 
-async function executeWorldbookRequest(method: string, params: Record<string, any>): Promise<unknown> {
+async function executeWorldbookRequest(method: string, params: Record<string, any>, queuedAt?: number): Promise<unknown> {
+    const handlerAt = queuedAt === undefined ? undefined : performance.now();
     const state = workspaceStore.getState();
     if (method === 'worldbook.mvu.config') {
         const book = find(params.name)!;
@@ -207,6 +210,7 @@ async function executeWorldbookRequest(method: string, params: Record<string, an
         const book = find(params.name)!;
         const current = helperBook(book);
         if (params.version !== current.version) throw new Error('世界书已被其他操作修改，请重新读取后更新');
+        if (Array.isArray(params.changes) && params.changes.length === 0) return { version: current.version, changes: [] };
         const entries = [...current.entries];
         for (const change of params.changes) {
             if (!Number.isInteger(change.index) || !entries[change.index] || entries[change.index].uid !== change.uid) throw new Error('世界书更新条目不匹配');
@@ -214,14 +218,21 @@ async function executeWorldbookRequest(method: string, params: Record<string, an
             for (const key of change.removed) delete entry[key];
             entries[change.index] = entry;
         }
+        const begin = performance.now();
+        let saveMs = 0, publishMs = 0, prepareMs = 0;
         if (!_.isEqual(entries, current.entries)) {
-            const updated = fromHelperWorldbookEntries(book, entries);
-            writeHelperWorldbook(updated); await saved();
+            const updated = fromHelperWorldbookEntries(book, entries, current.entries);
+            const publishAt = performance.now(); prepareMs = publishAt - begin;
+            writeHelperWorldbook(updated);
+            const start = performance.now(); publishMs = start - publishAt; await saved(); saveMs = performance.now() - start;
         }
+        const replyAt = performance.now();
         const updated = helperBook(find(params.name)!);
         // Return normalization changes too, without retransmitting unchanged content.
         const changes = updated.entries.flatMap((entry, index) => _.isEqual(entry, current.entries[index]) ? [] : [{ index, entry }]);
-        return { version: updated.version, changes };
+        const finished = performance.now();
+        return { version: updated.version, changes, saveMs, prepareMs, publishMs, replyMs: finished - replyAt,
+            ...(handlerAt !== undefined && queuedAt !== undefined && { queueMs: handlerAt - queuedAt, handlerMs: finished - handlerAt }) };
     }
     if (method.startsWith('worldbook.legacy.')) {
         const book = find(params.name)!;

@@ -26,7 +26,7 @@ The repository includes three TipsyIsle plugin examples:
 
 - **[Story Journal](../examples/plugins/story-journal):** Records a note for the current route when a reply is saved and lets players add their own notes. Recent notes can serve as a recap for the next generation, and it optionally consumes the visual chronicle service. It demonstrates event subscriptions, route storage, settings, cross-plugin services, and prompt contributions.
 - **[Action Options](../examples/plugins/action-options):** Extracts action choices from a character reply and puts the player's selected option into the input draft. The player decides when to send it. It demonstrates message commands, reply storage, and composer interaction.
-- **[Lumina Director](../examples/plugins/lumina-director/README.md):** Zero-friction narrative visual director with auto visual profiling, branch-aware continuity ledgers, streaming checkpoint pre-rendering, multi-protocol image generation, and scroll-synced stage backdrops (SDK 1.2.0).
+- **Lumina Director (separate signed plugin):** Narrative visual director with automatic visual profiles, branch-aware continuity, streaming checkpoints, image generation, and scroll-synced stage backdrops (SDK 1.2.0).
 
 Install dependencies from the repository root, then inspect the packaging commands:
 
@@ -53,6 +53,16 @@ The host API organizes capabilities into explicit domains:
 | `services` | Declare versioned services and call methods exposed by other plugins. | Plugins that combine into richer experiences. |
 
 The ideas listed here describe what the APIs can support; they do not imply that finished plugins for every use case already exist.
+
+### Embedded full-text search on Windows
+
+Windows plugins can use the embedded database through `api.tdb`. It exposes native TQL, graph, vector and document operations, transactions and snapshots. See the [SDK declarations](../packages/plugin-sdk/trivium.d.ts) and the [TQL console example](../examples/plugins/trivium-tql).
+
+Plugins can bind an index collection to the embedded TriviumDB BM25 backend. Declare `index.manage` and add `"indexes": [{ "collection": "memory", "backend": "triviumdb-bm25" }]` to the manifest. Check for `index.triviumdb-bm25` in the features returned by `api.host.capabilities()`. The collection uses the existing `index.put/remove/search` methods. Both prompt stages support read-only text queries.
+
+The backend stores up to 5,000 documents per plugin ID and signing identity across its native collections on each device. Passing a vector returns `INVALID_ARGUMENT`. A host without this backend returns `UNAVAILABLE` for a declared collection. Other collections use the default index. Rebuild from source data when changing an existing collection's backend.
+
+The [story memory example](../examples/plugins/trivium-memory/main.ts) indexes the active route's latest 128 settled messages, using a summary or the first 2,400 characters. It rechecks each match against the current conversation, reply version, and visibility before contributing up to three excerpts.
 
 ## Build for long stories and multiple branches
 

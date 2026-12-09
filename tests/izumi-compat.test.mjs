@@ -63,6 +63,8 @@ async function loadTestBundle() {
                 'export { requestNativeResource } from "./src/compatibility/native-resource-host.ts";',
                 'export { setHelperChatMessages, saveLegacyChat } from "./src/store/workspace/message-edits.ts";',
                 'export { sendUserMessageAndGenerate, isGenerationPreparing } from "./src/store/workspace/generation.ts";',
+                'export { getScopedVariables, replaceScopedVariables } from "./src/store/scoped-variable-store.ts";',
+                'export { generationState } from "./src/plugins/native/checkpoints.ts";',
                 'export { setStoryRuntimeLoading } from "./src/core/sync/activity.ts";',
                 'export { schemaRegistryStore } from "./src/registry/schema-registry.ts";',
                 'export { tavernEventBus } from "./src/sandbox/event-bus.ts";',
@@ -673,6 +675,62 @@ test('commitPromptVariableChanges allows non-structural in-place edits only whil
         else Object.defineProperty(globalThis, 'window', { configurable: true, value: prevWindow });
         await cleanup();
     }
+});
+
+test('story generation keeps the reply and preceding variables when a later JSONPatch operation fails', async t => {
+    installMemoryLocalStorage();
+    const realSetTimeout = globalThis.setTimeout;
+    const longTimers = new Set();
+    globalThis.setTimeout = (fn, ms, ...args) => {
+        const timer = realSetTimeout(fn, ms, ...args);
+        if (ms >= 5_000) { timer.unref(); longTimers.add(timer); }
+        return timer;
+    };
+    t.after(() => { for (const timer of longTimers) clearTimeout(timer); globalThis.setTimeout = realSetTimeout; });
+    const { mod, cleanup } = await loadTestBundle();
+    t.after(cleanup);
+    const chatId = 'chat_mvu_failed_patch', cardId = 'card_mvu_failed_patch', openingId = 'opening';
+    const prose = '她把灯放回了窗边。';
+    const invalidBatch = '<UpdateVariable><JSONPatch>[{"op":"replace","path":"/count","value":9},{"op":"replace","path":"/missing","value":2}]</JSONPatch></UpdateVariable>';
+    const validBatch = '<UpdateVariable><JSONPatch>{"op":"replace","path":"/count","value":4}, {"op":"add","path":"/fixed","value":true}</JSONPatch></UpdateVariable>';
+    const originalFetch = globalThis.fetch;
+    let requests = 0;
+    globalThis.fetch = async input => {
+        if (input === '/api/tipsy-isle/health') return new Response(null, { status: 404 });
+        assert.equal(input, 'https://mvu.example.invalid/v1/chat/completions');
+        requests++;
+        return Response.json({ choices: [{ index: 0, message: { content: prose + invalidBatch } },
+            { index: 1, message: { content: prose + validBatch } }] });
+    };
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+    try {
+        mod.setStoryRuntimeLoading(false);
+        await Promise.resolve();
+    } finally {
+        if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow);
+        else delete globalThis.window;
+    }
+    mod.schemaRegistryStore.setState(draft => { draft.values['api.custom_url'] = 'https://mvu.example.invalid/v1'; draft.values['api.stream'] = false; });
+    mod.workspaceStore.setState({ activeChatId: chatId, activeCharacterId: cardId, activeLeafId: openingId,
+        characters: [{ id: cardId, name: 'MVU', firstMessage: '开场', alternateGreetings: [], description: '', personality: '', scenario: '',
+            systemPrompt: '', mesExample: '', postHistoryInstructions: '', creatorNotes: '', regexScripts: [], cardScripts: [], tags: [], extensions: {} }],
+        messages: [{ id: openingId, chatId, parentId: null, floor: 0, role: 'assistant', speakerName: 'MVU', content: '开场', swipes: ['开场'], activeSwipeIndex: 0, extra: {} }] });
+    mod.replaceScopedVariables({ stat_data: { count: 1 } }, 'message', { messageId: openingId });
+    let received;
+    const off = mod.tavernEventBus.on('message_received', reply => { received = reply; });
+    t.after(off);
+    const result = await mod.sendUserMessageAndGenerate('继续');
+    assert.equal(requests, 1);
+    assert.ok(result.startsWith(prose));
+    assert.equal(received?.content, result);
+    assert.equal(received.extra?.tipsy_generation_incomplete, undefined);
+    assert.equal(received.swipes.length, 2);
+    assert.deepEqual(mod.getScopedVariables('message', { messageId: received.id }).stat_data, { count: 1 });
+    assert.deepEqual(received.extra.swipeVariables[1].stat_data, { count: 4, fixed: true });
+    assert.ok(mod.notificationStore.getState().items.some(item => item.kind === 'warning' && item.message.includes('增量校正变量')));
+    await mod.generationState(received.id).completion;
 });
 
 test('assemblePromptPipeline syncs in-place advice transfer after WORLD_INFO_ACTIVATED while preserving pre-transfer scan hits', async () => {

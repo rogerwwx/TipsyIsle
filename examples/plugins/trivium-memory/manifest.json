@@ -1,0 +1,16 @@
+{
+  "$schema": "../../../packages/plugin-sdk/manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "dev.triviumdb.story-memory",
+  "name": "TriviumDB 剧情记忆",
+  "publisher": "TriviumDB",
+  "description": "在 Windows 本机检索当前路线最近 128 条已结算消息，续写前召回相关剧情。",
+  "version": "0.1.0",
+  "hostApi": "^1.2.0",
+  "storageVersion": 1,
+  "entrypoints": { "main": "main.js" },
+  "permissions": ["story.read", "story.events", "generation.pipeline", "index.manage"],
+  "indexes": [{ "collection": "memory", "backend": "triviumdb-bm25" }],
+  "events": ["story.changed"],
+  "pipeline": ["beforeScan"]
+}

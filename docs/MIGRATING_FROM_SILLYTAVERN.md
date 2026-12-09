@@ -18,7 +18,9 @@ Export from SillyTavern, or use the original files supplied by the creator:
 | Your persona | Your name, avatar, and persona description. | Enter these in Settings → Persona (设置 → 个人资料). You can set a global persona and a story-specific identity. |
 | Model connection | Endpoint, API key, protocol, and model name. | Configure and save these in Settings → Model Connection (设置 → 模型连接). |
 
-In SillyTavern's chat manager, choose **Export as JSONL**, then select the file and its character under Library → Import Save (馆藏 → 导入存档) in TipsyIsle. Review the preview and confirm to create a new chat with its messages, alternate replies, and recognized variables. Worldbook timers restart. Group chats, branches stored in other chat files, third-party plugin state, and whole-directory migration are outside this import's scope. Existing themes, CSS, and extensions still need individual compatibility checks.
+In SillyTavern's chat manager, choose **Export as JSONL**, then select the file and its character under Library → Import Save (馆藏 → 导入存档) in TipsyIsle. Review the preview and confirm to create a new chat with its messages, alternate replies, and recognized variables. Worldbook timers restart. Group chats, branches stored in other chat files, and whole-directory migration are outside this import's scope. Existing themes, CSS, and extensions still need individual compatibility checks.
+
+For ST-BaiBai-Book, the chat file also carries per-message summaries and their story state, compressed summaries, and the chat variable template. Enable ST-BaiBai-Book under compatible extensions to read them. Global plugin settings, vector indexes, and frozen vector bundles are stored outside the chat file. Reconfigure and rebuild the local index if you use vector recall. If an earlier import is missing its memories, import the original `.jsonl` as a copy to leave the existing chat untouched. Other plugins can only recover explicitly supported fields.
 
 You can export a character card from its menu as a standard V2 / V3 PNG, including character data such as its embedded worldbook and regex scripts. This export does not include chat saves.
 

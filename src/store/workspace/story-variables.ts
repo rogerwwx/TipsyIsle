@@ -95,8 +95,9 @@ export async function commitMvuInitialization(payload: MvuInitializationPayload)
 }
 
 export async function commitMvuMessage(expected: { session: string; id: string; swipe: number; content: string; variables?: Record<string, unknown> },
-    result: { variables: Record<string, unknown>; writes?: VariableWrite[]; messageContent?: string }): Promise<void> {
+    result: { variables: Record<string, unknown>; writes?: VariableWrite[]; messageContent?: string }, signal?: AbortSignal): Promise<void> {
     await enqueuePersistentOperation(() => commitWorkspaceMutation(() => {
+        signal?.throwIfAborted();
         const node = getActiveChatMessages().find(message => message.id === expected.id);
         if (workspaceStore.getState().activeChatId !== expected.session || !node || node.activeSwipeIndex !== expected.swipe || node.content !== expected.content) throw new Error('变量结算期间消息或候选已改变');
         if (expected.variables && !_.isEqual(getScopedVariables('message', { messageId: node.id }), expected.variables)) throw new Error('校正期间消息变量已改变，请重新发起校正');

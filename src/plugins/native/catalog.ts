@@ -11,6 +11,8 @@ import { storyBucketsForPlugin } from './story-port';
 import { callVm } from './vm-client';
 import { vmLimits } from './vm-protocol';
 import { PluginApiError } from './errors';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
+import { resolveContentMode } from '../../../packages/plugin-sdk/lumina-content';
 
 const catalogKey = 'native_plugins_v1';
 const packageKey = (id: string) => `native_plugin_package:${id}`;
@@ -104,11 +106,16 @@ export function loadPluginDevice(plugin: InstalledPlugin): Promise<LocalPluginDa
     return deviceCache.get(id)!;
 }
 export const currentPluginDevice = (id: string) => deviceCache.get(id);
-export function rememberPluginDevice(id: string, value: LocalPluginData) { deviceCache.set(id, Promise.resolve(value)); }
+const deviceListeners = new Set<() => void>();
+export function watchPluginDevices(listener:()=>void){deviceListeners.add(listener);return ()=>{deviceListeners.delete(listener);};}
+export function rememberPluginDevice(id: string, value: LocalPluginData) { deviceCache.set(id, Promise.resolve(value)); for(const notify of deviceListeners)notify(); }
 
 export function normalizePluginSettings(manifest: PluginManifest, values: Settings, strict = false): Settings {
     return Object.fromEntries((manifest.settings ?? []).map(field => {
-        const value = values[field.id];
+        const saved = values[field.id];
+        const value = manifest.id === LUMINA_PLUGIN_ID && field.id === 'nsfw_mode' && field.type === 'select' && typeof saved === 'boolean'
+            ? resolveContentMode(saved)
+            : saved;
         if (strict && value !== undefined && !validSetting(field, value)) throw new Error(`请检查「${field.label}」的值`);
         return [field.id, validSetting(field, value) ? value : field.default];
     }));
@@ -166,9 +173,10 @@ export function reviewPlugin(pkg: PluginPackage): InstallReview {
 async function verifyPlugin(pkg: PluginPackage) {
     const { commands, events, generation, pipeline, tools, provides } = pkg.manifest;
     await callVm({ mode: 'verify', code: pkg.code, input: { commands: (commands ?? []).map(command => command.id), events: events ?? [], generation: generation === true,
-        pipeline: pipeline ?? [], tools: (tools ?? []).map(tool => tool.id), services: provides ?? [] } },
+        pipeline: pipeline ?? [], tools: (tools ?? []).map(tool => tool.id), services: provides ?? [], personaImage:!!pkg.manifest.personaImage, indexReferences:!!pkg.manifest.referenceIndex } },
         AbortSignal.timeout(vmLimits.commandWall));
     if (pkg.migration) await callVm({ mode: 'verify', code: pkg.migration, input: { migration: true } }, AbortSignal.timeout(vmLimits.commandWall));
+    if (pkg.attachment) await callVm({mode:'verify',code:pkg.attachment,input:{attachment:true}},AbortSignal.timeout(vmLimits.commandWall));
 }
 async function preparePluginData(pkg: PluginPackage): Promise<LocalPluginData> {
     const { id, storageVersion } = pkg.manifest;

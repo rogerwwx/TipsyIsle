@@ -19,10 +19,19 @@ function mapImages(value:any,transform:(id:string)=>string|undefined):any {
         else next[key]=mapImages(entry,transform);
     }return next;
 }
-export async function archiveImages(chat:ArchivedChat){const keys=new Map<string,{owner:string;id:string}>();visitBuckets(chat,(plugin,bucket)=>{const owner=`${plugin}:${bucket.owner}`;mapImages(bucket.values,id=>{keys.set(mediaKey(owner,id),{owner,id});return id;});});const images:PackedImage[]=[];let total=0;
+function attachmentImages(chat:ArchivedChat,transform:(owner:string,id:string)=>string|undefined,replace=false){
+    for(const node of chat.messages)for(const table of Object.values(node.nativeAttachments??{}))for(const [plugin,record] of Object.entries(table)){
+        pluginId.parse(plugin);fingerprint.parse(record.owner);
+        const map=(id:string)=>transform(`${plugin}:${record.owner}`,id);
+        for(const key of ['value','continuation','slots'] as const)if(record[key]!==undefined){const updated=mapImages(record[key],map);if(replace)record[key]=updated;}
+    }
+}
+export async function archiveImages(chat:ArchivedChat){const keys=new Map<string,{owner:string;id:string}>();const collect=(owner:string,id:string)=>{keys.set(mediaKey(owner,id),{owner,id});return id;};attachmentImages(chat,collect);visitBuckets(chat,(plugin,bucket)=>{const owner=`${plugin}:${bucket.owner}`;mapImages(bucket.values,id=>collect(owner,id));});const images:PackedImage[]=[];let total=0;
     if(!keys.size)return images;const {loadMedia}=await import('../plugins/native/media');for(const {owner,id} of keys.values()){const {blob}=await loadMedia(owner,id);if(!/^image\/(png|jpeg|webp)$/.test(blob.type))throw new Error('存档引用不支持的图片格式');if((total+=blob.size)>96*1024*1024)throw new Error('携图存档超过 96 MiB，可以关闭携图后导出');images.push({owner,id,mime:blob.type,bytes:new Uint8Array(await blob.arrayBuffer())});}return images;
 }
 export async function restoreImages(source:ArchivedChat,images:PackedImage[],save:(owner:string,blob:Blob)=>Promise<string>){const chat=structuredClone(source),map=new Map<string,string>(),wanted=new Set<string>();visitBuckets(chat,(plugin,bucket)=>{mapImages(bucket.values,id=>{wanted.add(mediaKey(`${plugin}:${bucket.owner}`,id));return id;});});
+    attachmentImages(chat,(owner,id)=>{wanted.add(mediaKey(owner,id));return id;});
     for(const image of images){const key=mediaKey(image.owner,image.id);if(!wanted.has(key)||map.has(key)||!/^image\/(png|webp|jpeg)$/.test(image.mime))throw new Error('图片与插件归属不符');map.set(key,await save(image.owner,new Blob([image.bytes],{type:image.mime})));}
+    attachmentImages(chat,(owner,id)=>map.get(mediaKey(owner,id)),true);
     visitBuckets(chat,(plugin,bucket)=>{bucket.values=mapImages(bucket.values,id=>map.get(mediaKey(`${plugin}:${bucket.owner}`,id)));delete bucket.operations;});return chat;
 }

@@ -646,3 +646,6 @@
         transition: none;
     }
 }
+.ti-inline-media-slot[slot] .ti-darkroom { margin:0; width:100%; aspect-ratio:3 / 2 !important; transform:none; box-sizing:border-box; }
+.ti-film-dock[hidden] { display:none; }
+.ti-film-lightbox-stage { touch-action:pan-y pinch-zoom; }

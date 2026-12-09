@@ -37,7 +37,10 @@ export function captureReadingBookmark(top: number, count: number, rowAt: (index
     }
     const row = rowAt(Math.min(lo, count - 1));
     const messageId = row?.dataset.messageId, swipeId = row?.dataset.readingSwipe;
-    if (row && messageId && swipeId !== undefined) return { messageId, swipeId, offset: Math.round(top - row.getBoundingClientRect().top) };
+    if (row && messageId && swipeId !== undefined) {
+        const bounds = row.getBoundingClientRect();
+        if (bounds.height > 0 && bounds.width > 0) return { messageId, swipeId, offset: Math.round(top - bounds.top) };
+    }
 }
 
 export function readingBookmarkAdjustment(bookmark: ReadingBookmark, row: HTMLElement, top: number) {

@@ -703,6 +703,7 @@ export function AdaptiveWorkspaceApp() {
                         onOpenPersona={setPersonaAnchor} onOpenConnection={() => openSettings('connection')} onReplayGuide={replayGuide} />}
                     <div className="ttm-active-conversation" hidden={showingHome || showingNightEmpty}>
                     <ConversationReading state={state} activeMessages={activeMessages} activeCharacter={activeCharacter} activePreset={activePreset}
+                        readingActive={!showingHome && !showingNightEmpty && (!compactLayout || mobileTab === 'chat')}
                         activeLorebooks={activeLorebooks} isFree={isFree} hasStory={hasStory} hasChat={hasChat} canPlay={canPlay}
                         workspaceReady={workspaceReady} needsConnection={needsConnection} onOpenConnection={() => openSettings('connection')}
                         layoutMode={themeState.layoutMode} hasWallpaper={!!skinWallpaper} illustrationAnchor={illustrationAnchor}

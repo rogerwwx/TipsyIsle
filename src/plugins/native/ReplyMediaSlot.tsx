@@ -8,10 +8,11 @@ import { nativePluginStore } from './catalog';
 import { latentFilm } from './latent-film';
 import { loadMedia, mediaIdentity } from './media';
 import { mountMediaSlot } from './prose-anchor';
-import { dispatchMediaAction, projectMedia, type MediaProjection } from './reply-media';
+import { canDeleteFilm, currentMediaTake, dispatchMediaAction, projectMedia, type MediaProjection } from './reply-media';
 import { openPluginMessageCommand } from './PluginCommands';
 import { getSandboxMountedKeys, sandboxMediaStore } from './sandbox-media-bridge';
 import './reply-media.css';
+import { createPhotoStack, photoGroups } from './photo-stack';
 
 function useImage(owner: string, id?: string) {
     const [state, setState] = useState<{ id: string; url: string; blob: Blob; name: string }>();
@@ -45,7 +46,11 @@ function ApertureIcon({ size = 14, spinning = false }: { size?: number; spinning
     );
 }
 
-export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose: () => void }) {
+export function FilmLightbox({ slot: initial, group, onClose }: { slot: MediaProjection; group?:MediaProjection[]; onClose: () => void }) {
+    const [selected,setSelected]=useState(initial.key);
+    const slot=group?.find(member=>member.key===selected) ?? initial;
+    const grouped=!!group && group.length>1;
+    const touch=useRef<{x:number;y:number}>();
     const { item } = slot;
     const owner = mediaIdentity(slot.plugin);
     const takes = item.takes ?? [];
@@ -59,12 +64,16 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
         setPending(true);
         try { await dispatchMediaAction(slot, action); } finally { setPending(false); }
     };
+    const navigate = (action:'previous'|'next') => {
+        if (!grouped) return void step(action);
+        setSelected(group[(group.findIndex(member=>member.key===slot.key)+group.length+(action==='next'?1:-1))%group.length].key);
+    };
 
     useEffect(() => {
         const onKey = (event: KeyboardEvent) => {
             if (event.key === 'Escape') onClose();
-            else if (event.key === 'ArrowLeft') void step('previous');
-            else if (event.key === 'ArrowRight') void step('next');
+            else if (event.key === 'ArrowLeft') navigate('previous');
+            else if (event.key === 'ArrowRight') navigate('next');
         };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
@@ -90,10 +99,11 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
         if (!item.commandId) return;
         const commandId = item.commandId;
         onClose();
-        try { openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node); } catch { /* Ignore if closed cleanly. */ }
+        const take=currentMediaTake(item);
+        try { openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node, take ? {slotId:item.slotId,id:take.id}:undefined); } catch { /* Ignore if closed cleanly. */ }
     };
 
-    const frameBadge = `FRAME ${String(index + 1).padStart(2, '0')} / ${String(Math.max(1, takes.length)).padStart(2, '0')}`;
+    const frameBadge = grouped ? `镜 ${group.indexOf(slot)+1} / ${group.length}` : `Take ${index + 1} / ${Math.max(1, takes.length)}`;
 
     return createPortal(
         <div className="ti-film-lightbox" role="dialog" aria-modal="true" aria-label={item.label} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
@@ -114,9 +124,9 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
                 </div>
             </header>
 
-            <div className="ti-film-lightbox-stage" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-                {takes.length > 1 && hudVisible && (
-                    <button type="button" className="ti-film-lightbox-nav is-prev" disabled={pending} onClick={() => void step('previous')} aria-label="上一帧">‹</button>
+            <div className="ti-film-lightbox-stage" onClick={(e) => { if (e.target === e.currentTarget) onClose(); }} onTouchStart={event=>{const point=event.touches[0];touch.current=event.touches.length===1?{x:point.clientX,y:point.clientY}:undefined;}} onTouchCancel={()=>{touch.current=undefined}} onTouchEnd={event=>{const start=touch.current;touch.current=undefined;if(!start)return;const point=event.changedTouches[0],dx=point.clientX-start.x;if(Math.abs(dx)>40 && Math.abs(dx)>1.4*Math.abs(point.clientY-start.y))navigate(dx<0?'next':'previous');}}>
+                {(grouped || takes.length > 1) && hudVisible && (
+                    <button type="button" className="ti-film-lightbox-nav is-prev" disabled={pending} onClick={() => navigate('previous')} aria-label={grouped?'上一镜':'上一帧'}>‹</button>
                 )}
                 {media ? (
                     <div className="ti-film-lightbox-frame">
@@ -124,10 +134,10 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
                         <span className="ti-film-lightbox-corners" aria-hidden="true" />
                     </div>
                 ) : (
-                    <p className="ti-film-lightbox-loading"><ApertureIcon size={18} spinning /> <span>正在从银盐底片读取原图…</span></p>
+                    <p className="ti-film-lightbox-loading"><ApertureIcon size={18} spinning={item.status!=='failed'} /> <span>{item.status==='failed'?'显影失败':item.status==='developing'?'暗房显影中…':'正在从银盐底片读取原图…'}</span></p>
                 )}
-                {takes.length > 1 && hudVisible && (
-                    <button type="button" className="ti-film-lightbox-nav is-next" disabled={pending} onClick={() => void step('next')} aria-label="下一帧">›</button>
+                {(grouped || takes.length > 1) && hudVisible && (
+                    <button type="button" className="ti-film-lightbox-nav is-next" disabled={pending} onClick={() => navigate('next')} aria-label={grouped?'下一镜':'下一帧'}>›</button>
                 )}
             </div>
 
@@ -140,7 +150,7 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
                     {takes.length > 1 && (
                         <div className="ti-film-lightbox-pager">
                             <button type="button" disabled={pending} onClick={() => void step('previous')} aria-label="上一帧">‹</button>
-                            <span>{index + 1} / {takes.length}</span>
+                            <span>Take {index + 1} / {takes.length}</span>
                             <button type="button" disabled={pending} onClick={() => void step('next')} aria-label="下一帧">›</button>
                         </div>
                     )}
@@ -151,7 +161,7 @@ export function FilmLightbox({ slot, onClose }: { slot: MediaProjection; onClose
     );
 }
 
-export function Darkroom({ slot }: { slot: MediaProjection }) {
+export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaProjection[] }) {
     const { item } = slot;
     const owner = mediaIdentity(slot.plugin);
     const takes = item.takes ?? [];
@@ -168,7 +178,7 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
         setImgLoaded(false);
     }, [media?.url]);
 
-    const click = async (action: MediaAction['action'], customId?: string) => {
+    const click = async (action: MediaAction['action'] | 'delete', customId?: string) => {
         if (pending) return;
         setPending(true);
         setToolsOpen(false);
@@ -186,7 +196,9 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
         setFault('');
         setToolsOpen(false);
         try {
-            openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node);
+            const take = currentMediaTake(item);
+            const fromMedia = slot.plugin.manifest.commands?.some(command => command.id === commandId && command.replyMediaLabel);
+            openPluginMessageCommand(slot.plugin.manifest.id, commandId, slot.node, (fromMedia || commandId==='darkroom') && take ? { slotId: item.slotId, id: take.id } : undefined);
         } catch (error) {
             setFault(error instanceof Error ? error.message : String(error));
         }
@@ -205,7 +217,7 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
         }
     };
 
-    const button = (action: MediaAction['action'], label: string, title = label) => (
+    const button = (action: MediaAction['action'] | 'delete', label: string, title = label) => (
         <button
             type="button"
             disabled={pending}
@@ -278,7 +290,7 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
                     </span>
                     {!fault && !developing && item.subtitle && <span className="ti-darkroom-subtitle">{item.subtitle}</span>}
                 </figcaption>
-                <div className="ti-film-dock">
+                <div className="ti-film-dock" hidden={slot.waiting}>
                     <button
                         type="button"
                         className={`ti-film-dock-toggle${toolsOpen ? ' is-open' : ''}`}
@@ -288,13 +300,13 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
                         onClick={() => setToolsOpen(v => !v)}
                     >
                         {toolsOpen ? <span aria-hidden="true">✕</span> : <ApertureIcon size={14} />}
-                        {takes.length > 1 && <span className="ti-film-dock-badge">{index + 1}/{takes.length}</span>}
+                        {takes.length > 1 && <span className="ti-film-dock-badge">Take {index + 1}/{takes.length}</span>}
                     </button>
                     <div className="ti-film-tools" data-open={toolsOpen ? 'true' : 'false'}>
                         {takes.length > 1 && (
                             <>
                                 {button('previous', '‹', '上一帧')}
-                                <span>{index + 1}/{takes.length}</span>
+                                <span>Take {index + 1}/{takes.length}</span>
                                 {button('next', '›', '下一帧')}
                             </>
                         )}
@@ -328,10 +340,11 @@ export function Darkroom({ slot }: { slot: MediaProjection }) {
                                 </button>
                             </>
                         )}
+                        {canDeleteFilm(slot.plugin, item) && button('delete', '删除', '删除插图')}
                     </div>
                 </div>
             </figure>
-            {lightbox && <FilmLightbox slot={slot} onClose={() => setLightbox(false)} />}
+            {lightbox && <FilmLightbox slot={slot} group={group} onClose={() => setLightbox(false)} />}
         </>
     );
 }
@@ -361,20 +374,25 @@ export function InlineMedia({ node, source, streaming = false }: { node: ChatMes
     const sandboxMountedByFrame = sandboxMediaStore.useStore((state) => state.byFrame);
     const ref = useRef<HTMLSpanElement>(null);
     const catalog = nativePluginStore.useStore((state) => state.catalog);
-    const [slots, setSlots] = useState<{ mount: HTMLElement; slot: MediaProjection }[]>([]);
+    const mounts=useRef(new Map<string,HTMLElement>()), stacks=useRef(new Map<string,ReturnType<typeof createPhotoStack>>());
+    const [slots, setSlots] = useState<{ mount: HTMLElement; slot: MediaProjection; group:MediaProjection[] }[]>([]);
+    useLayoutEffect(()=>()=>{for(const node of mounts.current.values())node.remove();for(const stack of stacks.current.values())stack.host.remove();mounts.current.clear();stacks.current.clear();},[]);
 
     useLayoutEffect(() => {
         const body = ref.current!.parentElement!;
         const mountedInSandbox = getSandboxMountedKeys(sandboxMountedByFrame, node.id);
-        const next = projectMedia(node)
-            .filter((slot) => !mountedInSandbox.has(slot.key))
-            .reverse()
-            .map((slot) => {
-                const mount = document.createElement('div');
-                mount.className = 'ti-inline-media-slot';
-                mountMediaSlot(body, mount, slot.item.anchor);
-                return { slot, mount };
-            });
+        const groups=photoGroups(projectMedia(node).filter(slot=>!mountedInSandbox.has(slot.key)));
+        const anchors:{mount:HTMLElement;slot:MediaProjection}[]=[], active=new Set<string>();
+        const next=groups.reverse().flatMap(group=>{
+            const first=group[0];
+            const rows=group.map(slot=>{const mount=mounts.current.get(slot.key)??document.createElement('div');mount.className='ti-inline-media-slot';mounts.current.set(slot.key,mount);return {slot,mount,group};});
+            let mount=rows[0].mount;
+            if(group.length>1){const id=first.sceneGroup!,list=first.plugin.settings.scene_stack_layout==='list',stack=stacks.current.get(id)??createPhotoStack(document,list);stacks.current.set(id,stack);active.add(id);stack.update(rows.map(row=>({key:row.slot.key,node:row.mount,ready:row.slot.item.status==='ready'})),list);mount=stack.host;mount.className='ti-inline-media-slot';}
+            else {mount.inert=false;mount.removeAttribute('slot');if(mount.parentElement?.shadowRoot || mount.parentElement?.classList.contains('ti-inline-media-slot'))mount.remove();}
+            mountMediaSlot(body,mount,first.item.anchor);anchors.push({mount,slot:first});return rows;
+        });
+        for(const [id,stack] of stacks.current)if(!active.has(id)){stack.host.remove();stacks.current.delete(id);}
+        for(const [key,mount] of mounts.current)if(!next.some(row=>row.slot.key===key)){mount.remove();mounts.current.delete(key);}
         setSlots(next);
 
         let raf = 0;
@@ -383,12 +401,12 @@ export function InlineMedia({ node, source, streaming = false }: { node: ChatMes
             ? new MutationObserver((records) => {
                 const relevant = records.some((record) => {
                     const target = record.target as HTMLElement | null;
-                    return target && !target.closest?.('.ti-inline-media-slot');
+                    return target && !target.closest?.('.ti-inline-media-slot') && [...record.addedNodes, ...record.removedNodes].some(node => !(node as Element).classList?.contains('ti-inline-media-slot'));
                 });
                 if (!relevant || raf) return;
                 raf = requestAnimationFrame(() => {
                     raf = 0;
-                    for (const { mount, slot } of next) {
+                    for (const { mount, slot } of anchors) {
                         mountMediaSlot(body, mount, slot.item.anchor);
                     }
                 });
@@ -399,14 +417,13 @@ export function InlineMedia({ node, source, streaming = false }: { node: ChatMes
         return () => {
             if (raf) cancelAnimationFrame(raf);
             observer?.disconnect();
-            next.forEach(({ mount }) => mount.remove());
         };
     }, [node, catalog, source, streaming, latent, sandboxMountedByFrame]);
 
     return (
         <>
             <span ref={ref} hidden />
-            {slots.map(({ mount, slot }) => createPortal(<Darkroom slot={slot} />, mount, slot.key))}
+            {slots.map(({ mount, slot,group }) => createPortal(<Darkroom slot={slot} group={group} />, mount, slot.key))}
         </>
     );
 }

@@ -312,7 +312,7 @@ export async function relayProviderCompletion(payload, response, signal) {
         response.end('data: [DONE]\n\n');
       } else {
         response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        response.end(JSON.stringify({ choices: [{ message: { ...result, reasoning_content: result.reasoning } }] }));
+        response.end(JSON.stringify({ choices: [{ message: { ...result, reasoning_content: result.reasoning }, finish_reason: event.reason }] }));
       }
       return;
     }

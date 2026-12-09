@@ -27,7 +27,7 @@ export function useConversationComposer(state: WorkspaceState, canPlay: boolean,
     const executeCommand = async (rawScript: string): Promise<string> => (await commandCompatibilityRuntime('slash', [rawScript], true)).pipe ?? '';
     const runSlashCommand = (rawScript: string): Promise<string> => runUiAction('执行指令', () => executeCommand(rawScript), '');
     const requestGenerate = (promptOverride?: string): Promise<string> =>
-        compatibilityStoryReady(state.activeChatId) ? runUiAction('生成回复', () => sendUserMessageAndGenerate(promptOverride), '') : Promise.resolve('');
+        compatibilityStoryReady(state.activeChatId) ? runUiAction('生成回复', () => sendUserMessageAndGenerate(promptOverride, 'normal', true), '') : Promise.resolve('');
 
     const send = async (text = isFree ? freeDraft : inputDraft, fromAuthor = false) => {
         const trimmed = text.trim();
@@ -36,7 +36,7 @@ export function useConversationComposer(state: WorkspaceState, canPlay: boolean,
             if (needsConnection) { openConnection(); return; }
             const id = state.activeChatId;
             setFreeDrafts(previous => ({ ...previous, [id]: '' }));
-            const sent = await runUiAction('发送消息', async () => { await sendUserMessageAndGenerate(trimmed); return true; }, false);
+            const sent = await runUiAction('发送消息', async () => { await sendUserMessageAndGenerate(trimmed, 'normal', true); return true; }, false);
             if (!sent) setFreeDrafts(previous => previous[id] ? previous : { ...previous, [id]: text });
             return;
         }
@@ -44,7 +44,7 @@ export function useConversationComposer(state: WorkspaceState, canPlay: boolean,
         compatibilityComposer('');
         const sent = await runUiAction('发送消息', async () => {
             if (trimmed.startsWith('/')) await executeCommand(trimmed);
-            else await sendUserMessageAndGenerate(trimmed);
+            else await sendUserMessageAndGenerate(trimmed, 'normal', !fromAuthor);
             return true;
         }, false);
         if (!sent && !compatibilityComposer()) compatibilityComposer(trimmed);

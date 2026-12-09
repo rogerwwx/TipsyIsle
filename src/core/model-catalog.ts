@@ -48,7 +48,7 @@ export function modelListConnection(fieldId: string, settings: Record<string, un
 }
 
 /** The settings UI and author API share one transport on web and installed clients. */
-export async function fetchModelCatalog(connection: ModelListConnection, signal?: AbortSignal): Promise<CatalogModel[]> {
+export async function fetchModelCatalog(connection: ModelListConnection, signal?: AbortSignal, requestLocalAccess = false): Promise<CatalogModel[]> {
     const report = diagnosticOperation('模型', '获取模型列表');
     let stage = '准备请求', httpStatus: number | undefined, detail: string | undefined;
     const request = (run: () => Promise<Response>) => { stage = '发送请求'; return run(); };
@@ -63,7 +63,7 @@ export async function fetchModelCatalog(connection: ModelListConnection, signal?
             response = await request(() => fetch(`/api/tipsy-isle/llm/catalog?provider=${encodeURIComponent(connection.catalogProvider!)}`, { signal: requestSignal }));
         } else if (flavor === 'tauri-native' && isGeminiSource(connection.source)) {
             const endpoint = geminiEndpoint(connection.baseUrl, 'models');
-            response = await request(() => platformFetch(endpoint.href, { headers: geminiHeaders(connection.apiKey ?? '', connection.includeHeaders), signal: requestSignal }));
+            response = await request(() => platformFetch(endpoint.href, { headers: geminiHeaders(connection.apiKey ?? '', connection.includeHeaders), signal: requestSignal }, requestLocalAccess));
         } else {
             if (!connection.baseUrl.trim()) throw new Error('请先填写 API 地址，再获取模型列表。');
             const base = connection.baseUrl.trim().replace(/\/+$/, '').replace(/\/(?:chat\/completions|messages|responses|embeddings|models)$/, '');
@@ -80,7 +80,7 @@ export async function fetchModelCatalog(connection: ModelListConnection, signal?
             if (!['http:', 'https:'].includes(endpoint.protocol)) throw new Error('API 地址需要以 http:// 或 https:// 开头。');
             response = await request(() => gateway ? fetch('/api/tipsy-isle/llm/models', { method: 'POST', headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ baseUrl: base, apiKey: connection.apiKey, source: connection.source, includeHeaders: connection.includeHeaders }), signal: requestSignal })
-                : platformFetch(endpoint.href, { headers, signal: requestSignal }));
+                : platformFetch(endpoint.href, { headers, signal: requestSignal }, requestLocalAccess));
         }
         httpStatus = response.status;
         stage = 'HTTP 响应';

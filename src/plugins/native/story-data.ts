@@ -138,7 +138,7 @@ export async function storyRead(method: string, args: unknown) {
     const needle = query.query?.normalize('NFKC').toLocaleLowerCase();
     const rows = needle ? route.path.filter(row => row.content.normalize('NFKC').toLocaleLowerCase().includes(needle)) : route.path;
     const result = page(rows, query.cursor, Math.min(query.limit ?? 12, 16), `${route.version.revision}${needle ? ':' + await signature(needle) : ''}`);
-    return { items: result.items.map(toStoryMessage), next: result.next, version: route.version };
+    return { items: result.items.map(node => toStoryMessage(node, route.point?.continuation.chatMetadata)), next: result.next, version: route.version };
 }
 
 export interface StoryPlan { after: ArchivedChat; address: RouteAddress; before: ArchivedChat; changed: string[]; added: string[]; affectsActive: boolean; preview: EditPreview['changes']; validation?: string }

@@ -80,7 +80,7 @@ export function sameRevisionValue(left: any, right: any): boolean {
 
 const withoutPluginRoute = ({ nativePluginRoute, ...point }: NonNullable<ArchivedChat['continuation']>) => point;
 
-function withoutPluginMessage({ nativePluginReplies, nativePluginOpeningRoutes, nativeRouteAnchors, branchStates, branchBases, ...node }: ArchivedChat['messages'][number]) {
+function withoutPluginMessage({ nativePluginReplies, nativePluginOpeningRoutes, nativeRouteAnchors, luminaDirections, nativeAttachments, branchStates, branchBases, ...node }: ArchivedChat['messages'][number]) {
     const withoutState = (states: typeof branchStates) => states && Object.fromEntries(Object.entries(states).map(([key, point]) =>
         [key, { ...point, continuation: withoutPluginRoute(point.continuation) }]));
     return { ...node, branchStates: withoutState(branchStates), branchBases: withoutState(branchBases) };
@@ -92,30 +92,39 @@ export function sameAuthorStory(left: ArchivedChat, right: ArchivedChat): boolea
 }
 
 function sameStoryValue(left: ArchivedChat, right: ArchivedChat, authorOnly = false): boolean {
+    const matched = new WeakMap<object, WeakSet<object>>();
+    const equal = (a: any, b: any): boolean => {
+        if (a === b) return true;
+        if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') {
+            if (a !== null && typeof a === 'object' || b !== null && typeof b === 'object') return false;
+            return (typeof a === 'number' && !Number.isFinite(a) ? null : a) === (typeof b === 'number' && !Number.isFinite(b) ? null : b);
+        }
+        if (matched.get(a)?.has(b)) return true;
+        if (Array.isArray(a) !== Array.isArray(b)) return false;
+        if (Array.isArray(a)) {
+            if (a.length !== b.length) return false;
+            for (let index = 0; index < a.length; index++) if (!equal(a[index] ?? null, b[index] ?? null)) return false;
+        } else {
+            for (const key of Object.keys(a)) if (!equal(a[key], Object.hasOwn(b, key) ? b[key] : undefined)) return false;
+            for (const key of Object.keys(b)) if (!Object.hasOwn(a, key) && b[key] !== undefined) return false;
+        }
+        let peers = matched.get(a);
+        if (!peers) matched.set(a, peers = new WeakSet());
+        peers.add(b);
+        return true;
+    };
     const { messages: leftMessages, continuation: leftContinuation, ...leftFields } = left;
     const { messages: rightMessages, continuation: rightContinuation, ...rightFields } = right;
     if (authorOnly) { delete leftFields.syncLabel; delete rightFields.syncLabel; delete leftFields.title; delete rightFields.title; }
-    return leftMessages.length === rightMessages.length && canonical(leftFields) === canonical(rightFields)
+    return leftMessages.length === rightMessages.length && equal(leftFields, rightFields)
         && leftMessages.every((message, index) => {
             const peer = rightMessages[index];
             if (message === peer) return true;
-            return message.id === peer.id && canonical(authorOnly ? withoutPluginMessage(message) : message)
-                === canonical(authorOnly ? withoutPluginMessage(peer) : peer);
+            return message.id === peer.id && equal(authorOnly ? withoutPluginMessage(message) : message,
+                authorOnly ? withoutPluginMessage(peer) : peer);
         })
-        && sameStoryContinuation(authorOnly && leftContinuation ? withoutPluginRoute(leftContinuation) : leftContinuation,
+        && equal(authorOnly && leftContinuation ? withoutPluginRoute(leftContinuation) : leftContinuation,
             authorOnly && rightContinuation ? withoutPluginRoute(rightContinuation) : rightContinuation);
-}
-
-function sameStoryContinuation(left: any, right: any): boolean {
-    if (left === right) return true;
-    if (!left || !right) return false;
-    const { variables: leftVariables, ...leftFields } = left;
-    const { variables: rightVariables, ...rightFields } = right;
-    const { message: leftMessages, ...leftScopes } = leftVariables;
-    const { message: rightMessages, ...rightScopes } = rightVariables;
-    return canonical(leftFields) === canonical(rightFields) && canonical(leftScopes) === canonical(rightScopes)
-        && Object.keys(leftMessages).length === Object.keys(rightMessages).length
-        && Object.entries(leftMessages).every(([id, bucket]) => bucket === rightMessages[id] || canonical(bucket) === canonical(rightMessages[id]));
 }
 
 export function revise(state: SyncState, id: string, value: any, links?: SyncRevision['links']): void {

@@ -33,7 +33,7 @@ function outerParagraphs(blocks: HTMLElement[]): HTMLElement[] {
     );
 }
 
-export function hasSubstantialOuterProse(body: HTMLElement, anchor?: ProseAnchorSpec): boolean {
+export function hasSubstantialOuterProse(body: HTMLElement, anchor?: ProseAnchorSpec, exactOnly = false): boolean {
     const blocks = outerMarkdownBlocks(body);
     if (!blocks.length) return false;
     const paragraphs = outerParagraphs(blocks);
@@ -52,6 +52,7 @@ export function hasSubstantialOuterProse(body: HTMLElement, anchor?: ProseAnchor
             if (hit) return true;
         }
     }
+    if (exactOnly) return false;
     const totalLen = blocks.reduce((sum, block) => sum + normalizeText(block.textContent ?? '').length, 0);
     if (totalLen >= 80) return true;
     const substantiveParagraphs = paragraphs.filter((node) => normalizeText(node.textContent ?? '').length >= 20);

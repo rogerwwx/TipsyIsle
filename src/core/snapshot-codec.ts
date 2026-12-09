@@ -96,6 +96,17 @@ async function pack(value: any, writes: Record<string, any>, wire = false): Prom
                     } else continuation[field] = await pool(part);
                 }
                 result[key] = continuation;
+            } else if (!wire && key === 'storyWorldbooks' && Array.isArray(entry)) {
+                result[key] = await pool(entry, async books => {
+                    const list: unknown[] = [];
+                    for (const book of books) {
+                        if (!Array.isArray(book?.entries)) { list.push(await walk(book)); continue; }
+                        const packedBook = await walk({ ...book, entries: [] });
+                        for (const row of book.entries) packedBook.entries.push(typeof row?.content === 'string' && row.content.length >= 2048 ? await pool(row) : await walk(row));
+                        list.push(packedBook);
+                    }
+                    return list;
+                });
             } else if ((key === 'embeddedLorebook' || key === 'characterBook' || key === 'storyCharacter' || key === 'storyWorldbooks' || key === 'inUsePreset') && entry && typeof entry === 'object') {
                 result[key] = await pool(entry);
             } else result[key] = await walk(entry);
@@ -214,8 +225,11 @@ export async function encodeSnapshots(snapshots: Record<string, any>, references
 export async function decodeSnapshot(value: any, read: (key: string) => Promise<any>, readMany?: (keys: string[]) => Promise<Record<string, any>>, collection?: string): Promise<any> {
     if (value?.$format !== format) return value;
     const loaded = new Map<string, any>();
-    const reference = (item: any): string | undefined => item && typeof item === 'object' && Object.keys(item).length === 1
-        ? item.$tipsyImage ?? item.$tipsyRecord : undefined;
+    const reference = (item: any): string | undefined => {
+        if (!item || typeof item !== 'object') return;
+        const key = item.$tipsyImage ?? item.$tipsyRecord;
+        return key && Object.keys(item).length === 1 ? key : undefined;
+    };
     let roots = [value.value];
     while (roots.length) {
         const missing = new Set<string>();

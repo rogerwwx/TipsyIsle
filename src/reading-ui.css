@@ -241,11 +241,14 @@ a { color: var(--ti-accent); text-underline-offset: 3px; }
 .ttm-composer-hint { display: flex; justify-content: space-between; gap: 12px; margin-top: 4px; font-size: 10px; color: var(--ti-text-muted); }
 .ttm-composer-tools { max-height: 30vh; overflow: auto; padding: 12px 0; }
 .ttm-composer-tools summary { font-size: 12px; color: var(--ti-text-muted); cursor: pointer; }
-.ttm-composer-shortcuts { margin-bottom: 8px; padding-bottom: 8px; border-bottom: 1px solid var(--ti-border); }
-.ttm-composer-shortcuts h3 { margin: 0 0 8px; color: var(--ti-text-muted); font-size: 12px; font-weight: 600; }
-.ttm-composer-shortcuts .ttm-composer-quickbar { gap: 6px; overflow: visible; margin-bottom: 0; }
-.ttm-composer-shortcuts .ttm-composer-quickbar > span { display: inline-flex; align-items: center; min-width: 0; max-width: 100%; }
-.ttm-composer-shortcuts .ttm-btn-secondary { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.ttm-composer-quickbar.ttm-composer-shortcuts { flex-wrap: nowrap; gap: 6px; overflow-x: auto; overflow-y: hidden; max-width: 100%; scrollbar-width: thin; }
+.ttm-composer-shortcuts > * { flex: 0 0 auto; }
+.ttm-composer-shortcuts > span { display: inline-flex; align-items: center; }
+.ti-delete-film-dialog { width: min(22rem, calc(100% - 32px)); padding: 20px; border: 1px solid var(--ti-border); border-radius: 14px; background: var(--ti-bg-primary); color: var(--ti-text-primary); }
+.ti-delete-film-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+.ti-delete-film-dialog h3 { margin: 0; }
+.ti-delete-film-dialog p { margin: 10px 0 16px; }
+.ti-delete-film-dialog > div { display: flex; justify-content: flex-end; gap: 8px; }
 .ttm-reasoning-drawer { padding: 12px 28px; font-size: 12px; max-height: 25vh; overflow: auto; color: var(--ti-text-muted); }
 
 /* Shared controls. */

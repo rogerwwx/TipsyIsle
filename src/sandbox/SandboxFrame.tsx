@@ -18,9 +18,10 @@ import { saveExport } from '../core/platform-files';
 import { nativePluginStore } from '../plugins/native/catalog';
 import { latentFilm } from '../plugins/native/latent-film';
 import { loadMedia, mediaIdentity } from '../plugins/native/media';
-import { dispatchMediaAction, projectMedia, type MediaProjection } from '../plugins/native/reply-media';
+import { canDeleteFilm, dispatchMediaAction, projectMedia, type MediaProjection } from '../plugins/native/reply-media';
 import { clearSandboxMountedMedia, setSandboxMountedMedia } from '../plugins/native/sandbox-media-bridge';
 import type { SandboxMediaPayload } from './sandbox-media-shim';
+import { FilmLightbox } from '../plugins/native/ReplyMediaSlot';
 import type { ChatMessageNode, SandboxRpcRequest, SandboxRpcResponse, VariableScopeLevel } from '../types';
 
 export interface SandboxFrameProps {
@@ -67,6 +68,9 @@ export function SandboxFrame({
     const latentItems = latentFilm.useStore((state) => state.items);
     const pluginCatalog = nativePluginStore.useStore((state) => state.catalog);
     const mediaSlotsRef = useRef<MediaProjection[]>([]);
+    const [lightboxKey,setLightboxKey]=useState('');
+    const slots=useMemo(()=>messageNode ? projectMedia(messageNode) : [],[messageNode,latentItems,pluginCatalog]);
+    const lightbox=slots.find(slot=>slot.key===lightboxKey);
     const mediaBlobCacheRef = useRef<Map<string, { blob: Blob; name: string }>>(new Map());
     const presentationVars = () => {
         const tokens = readingThemeTokens();
@@ -131,7 +135,6 @@ export function SandboxFrame({
         const targetWin = iframeRef.current?.contentWindow;
         if (!targetWin) return;
         let cancelled = false;
-        const slots = messageNode ? projectMedia(messageNode) : [];
         mediaSlotsRef.current = slots;
         if (!slots.length) {
             targetWin.postMessage({ kind: 'tipsy:sandbox-media', slots: [] }, '*');
@@ -166,6 +169,7 @@ export function SandboxFrame({
                 if (cancelled) return;
                 payload.push({
                     key: slot.key,
+                    sceneGroup:slot.sceneGroup, list:slot.plugin.settings.scene_stack_layout==='list', waiting:slot.waiting,
                     slotId: item.slotId,
                     status: item.status,
                     label: item.label,
@@ -176,6 +180,7 @@ export function SandboxFrame({
                     takeIndex,
                     takeCount: takes.length,
                     canStage: slot.plugin.grants.includes('ui.stage'),
+                    canDelete: canDeleteFilm(slot.plugin, item),
                     mediaId,
                     blob,
                 });
@@ -187,7 +192,7 @@ export function SandboxFrame({
         return () => {
             cancelled = true;
         };
-    }, [loadedDocument, srcDoc, messageNode, messageId, frameId, latentItems, pluginCatalog]);
+    }, [loadedDocument, srcDoc, slots, messageId, frameId]);
 
     useEffect(() => {
         const win = iframeRef.current?.contentWindow;
@@ -303,7 +308,9 @@ export function SandboxFrame({
                         const action = String(data.params?.action ?? '');
                         const slot = mediaSlotsRef.current.find((item) => item.key === key);
                         if (!slot) throw new Error('插图槽位已更新，请重试');
-                        if (action === 'save') {
+                        if (action === 'lightbox') {
+                            if (!slot.waiting && slot.item.status==='ready') setLightboxKey(key);
+                        } else if (action === 'save') {
                             const takes = slot.item.takes ?? [];
                             const takeIndex = takes.length ? Math.min(slot.item.activeTake ?? 0, takes.length - 1) : 0;
                             const mediaId = takes[takeIndex]?.id;
@@ -316,7 +323,7 @@ export function SandboxFrame({
                             const base = (cached.name || slot.item.label || 'lumina-frame').replace(/[\\/:*?"<>|]/g, '-');
                             const ext = cached.blob.type.split('/')[1] || 'webp';
                             await saveExport(cached.blob, /\.\w{1,6}$/.test(base) ? base : `${base}.${ext}`);
-                        } else if (action === 'reroll' || action === 'previous' || action === 'next' || action === 'bookmark' || action === 'stage') {
+                        } else if (action === 'reroll' || action === 'previous' || action === 'next' || action === 'bookmark' || action === 'stage' || action === 'delete') {
                             await dispatchMediaAction(slot, action as MediaAction['action']);
                         } else {
                             throw new Error(`不支持的插图操作：${action}`);
@@ -357,6 +364,7 @@ export function SandboxFrame({
 
     return (
         <div className="ttm-sandbox-container" data-block-type={blockType} style={{ position: 'relative' }}>
+                {lightbox && <FilmLightbox key={lightbox.key} slot={lightbox} group={lightbox.sceneGroup?slots.filter(slot=>slot.sceneGroup===lightbox.sceneGroup):undefined} onClose={()=>setLightboxKey('')} />}
                 {loading && <StreamingMessage preview={{ source: '', status: '', phase: 'layout', document: false, scope: frameId,
                     parts: [{ id: 'author-load', type: 'waiting', content: '', complete: true, key: componentTargets?.[0]?.key, label: '互动内容' }] }} />}
                 <iframe

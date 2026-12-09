@@ -123,7 +123,7 @@ export function StorySaveDialog({ anchor, mode, onClose, onOpened, onExported, s
     const binding = target && bindings[target.id];
     const required = binding ? [binding.primary, ...binding.additional] : [typeof target?.primaryWorldbook === 'string' ? target.primaryWorldbook : null, ...target?.additionalWorldbooks ?? []];
     const missing = [...new Set(required)].filter((name): name is string => !!name && !books.some(book => book.name === name));
-    const last = resource ? storySaveExcerpt(resource.chat) : data?.kind === 'tavern' ? storySaveExcerpt({ messages: data.messages, activeLeafId: data.messages.at(-1)!.id }) : '';
+    const last = resource ? storySaveExcerpt(resource.chat) : data?.kind === 'tavern' ? storySaveExcerpt({ messages: data.messages, activeLeafId: data.messages.at(-1)!.id, continuation: data }) : '';
 
     return <AnchoredDialog compact fitContent className="ttm-story-save-dialog" title={mode === 'import' ? '导入故事存档' : '导出故事存档'}
         anchor={anchor} onClose={onClose} closeDisabled={busy === 'saving' || busy === 'card'}>

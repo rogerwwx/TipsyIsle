@@ -5,7 +5,7 @@ import { generateForHelper, stopHelperGeneration } from './helper-generation';
 import { commandCompatibilityRuntime, publishCompatibilityGenerationProgress } from './runtime-client';
 import { findUpdateMarkupBlocks } from '../pipeline/mvu-markup';
 import { readMvuCommands } from '../pipeline/mvu-commands';
-import { parseMvuStructuredValue, mvuJsonValue } from '../pipeline/mvu-values';
+import { MvuPatchFormatError, readMvuPatchPayload } from '../pipeline/mvu-patch';
 import type { HelperGenerationConfig } from './contracts';
 import type { CompletionResult } from '../core/platform-bridge';
 import { resolveMvuConnection } from './mvu-connection';
@@ -29,17 +29,13 @@ export function normalizeExtraAnalysisResult(result: string | Partial<Completion
     const tool = typeof result === 'string' ? undefined : result.tool_calls?.find(call => call.function.name === 'update_variables');
     if (tool) text = tool.function.arguments;
     const updates = findUpdateMarkupBlocks(text, 'update');
-    const last = updates.filter(block => block.closed).at(-1) ?? updates.at(-1);
+    if (updates.some(block => !block.closed)) throw new MvuPatchFormatError('额外模型的 UpdateVariable 标签不完整');
+    const last = updates.at(-1);
     let body = last ? text.slice(last.contentStart, last.contentEnd) : text;
     const commands = readMvuCommands(body);
     const patchesInBody = findUpdateMarkupBlocks(body, 'patch');
-    if (patchesInBody.some(block => !block.closed)) throw new Error('额外模型的 JSONPatch 标签不完整');
     if (commands.commands.length || patchesInBody.some(block => !block.discarded)) return `<UpdateVariable>${body}</UpdateVariable>`;
-    const parsed = mvuJsonValue(parseMvuStructuredValue(body));
-    const patches = Array.isArray(parsed) ? parsed : parsed?.json_patch ?? parsed?.patches ?? parsed?.patch ?? parsed?.operations
-        ?? (typeof parsed?.op === 'string' && typeof parsed.path === 'string' ? [parsed] : undefined);
-    if (!Array.isArray(patches)) throw new Error('额外模型未返回变量更新命令或 JSONPatch 数组');
-    const analysis = !Array.isArray(parsed) && typeof parsed.analysis === 'string' ? parsed.analysis : '';
+    const { patches, analysis } = readMvuPatchPayload(body, false);
     // Formatted output includes author-visible analysis as well as operations.
     // Preserve both sections so existing card display regexes see the upstream shape.
     body = `<Analysis>\n${analysis}\n</Analysis>\n<JSONPatch>\n${JSON.stringify(patches, null, 2)}\n</JSONPatch>`;

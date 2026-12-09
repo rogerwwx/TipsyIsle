@@ -24,6 +24,7 @@ import type { ReactNode } from 'react';
 import type { ChatMessageNode, LayoutMode } from '../types';
 
 export interface VirtualChatStreamProps extends ReadingNavigationProps {
+    readingActive?: boolean;
     introduction?: ReactNode;
     freeChat?: boolean;
     messages: ChatMessageNode[];
@@ -56,6 +57,7 @@ function MessageProse({ source }: { source: string }) {
 }
 
 export function VirtualChatStream({
+    readingActive = true,
     introduction,
     freeChat,
     messages,
@@ -95,10 +97,12 @@ export function VirtualChatStream({
     const [initialBookmark] = useState(() => readReadingBookmark(chatId));
     const restoreRef = useRef({ started: false, bookmark: initialBookmark });
     const followEnd = useRef(true);
+    const explicitLatest = useRef(false);
+    const wasReading = useRef(readingActive);
     const previousMessages = useRef(messages);
     const stopRestoring = useCallback(() => { restoreRef.current.bookmark = undefined; }, []);
     const handleReadingActivity = useCallback((activity?: 'scroll' | 'tap') => {
-        if (activity !== 'tap') stopRestoring();
+        if (activity !== 'tap') { stopRestoring(); explicitLatest.current = false; }
         onReadingActivity(activity);
     }, [onReadingActivity, stopRestoring]);
     useEffect(() => {
@@ -107,12 +111,13 @@ export function VirtualChatStream({
     }, [handleReadingActivity]);
     useLayoutEffect(() => {
         const container = containerRef.current!;
+        if (!readingActive) return;
         return trackReadingBookmark(container, () => {
             if (!restoreRef.current.started || restoreRef.current.bookmark || !container.clientHeight) return;
             const rows = container.querySelectorAll<HTMLElement>(':scope > [data-message-id]');
             return captureReadingBookmark(container.getBoundingClientRect().top, rows.length, index => rows[index]);
         }, bookmark => writeReadingBookmark(chatId, bookmark));
-    }, [chatId]);
+    }, [chatId, readingActive]);
 
     const [actionSheetNode, setActionSheetNode] = useState<ChatMessageNode | null>(null);
     const replaySource = actionSheetNode && [...messages].reverse().find(node => node.floor <= actionSheetNode.floor && node.role === 'assistant');
@@ -132,7 +137,8 @@ export function VirtualChatStream({
         const el = containerRef.current;
         if (!el) return;
         const updateViewport = () => {
-            setViewportHeight(el.clientHeight || 720);
+            if (!el.clientHeight) return;
+            setViewportHeight(el.clientHeight);
             setScrollTop(el.scrollTop);
             setIntroductionHeight(introductionRef.current?.offsetHeight ?? 0);
         };
@@ -201,7 +207,12 @@ export function VirtualChatStream({
     useLayoutEffect(() => {
         const container = containerRef.current!;
         const restore = restoreRef.current;
+        const returning = readingActive && !wasReading.current;
+        wasReading.current = readingActive;
+        if (!readingActive) return;
+        if (returning && !explicitLatest.current) restore.bookmark = readReadingBookmark(chatId);
         if (!messages.length || !container.clientHeight) return;
+        if (explicitLatest.current) { container.scrollTop = container.scrollHeight; setScrollTop(container.scrollTop); return; }
         const previous = previousMessages.current;
         previousMessages.current = messages;
         const last = messages[messages.length - 1];
@@ -235,7 +246,7 @@ export function VirtualChatStream({
         }
         setScrollTop(container.scrollTop);
         return () => clearTimeout(release);
-    }, [messages, offsets, startIndex, endIndex, introductionHeight, viewportHeight, hasIntroduction, stopRestoring]);
+    }, [messages, offsets, startIndex, endIndex, introductionHeight, viewportHeight, hasIntroduction, stopRestoring, readingActive, chatId]);
     const lastJump = useRef(jumpRequest);
     useEffect(() => {
         if (!jumpRequest || jumpRequest === lastJump.current) return;
@@ -245,12 +256,14 @@ export function VirtualChatStream({
         const behavior: ScrollBehavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth';
         if (jumpMode === 'latest-bottom') {
             stopRestoring();
+            explicitLatest.current = true;
             followEnd.current = true;
-            container.scrollTo({ top: container.scrollHeight, behavior });
+            container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
             onReplyPosition('none');
             return;
         }
         if (!replyId) return;
+        explicitLatest.current = false;
         const data = navigationRef.current;
         const index = data.messages.findIndex(node => node.id === replyId);
         if (index < 0) return;

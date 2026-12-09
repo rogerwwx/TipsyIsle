@@ -6,6 +6,9 @@ export interface SandboxAnchorSpec {
 }
 
 export interface SandboxMediaPayload {
+    sceneGroup?:string;
+    list?:boolean;
+    waiting?:boolean;
     key: string;
     slotId: string;
     status: 'developing' | 'ready' | 'failed';
@@ -17,6 +20,7 @@ export interface SandboxMediaPayload {
     takeIndex: number;
     takeCount: number;
     canStage: boolean;
+    canDelete?: boolean;
     mediaId?: string;
     blob?: Blob;
 }
@@ -98,7 +102,7 @@ export function isInteractiveWidgetDocument(doc: Document): boolean {
 export function findSandboxParagraphAnchor(
     doc: Document,
     anchor?: SandboxAnchorSpec,
-    options?: { allowIndexFallback?: boolean },
+    options?: { allowIndexFallback?: boolean; readerOnly?: boolean },
 ): Element | null {
     // Keep this function 100% self-contained: tavern-shim-source embeds findSandboxParagraphAnchor.toString() into srcdoc iframes.
     const body = doc ? doc.body : null;
@@ -248,10 +252,31 @@ export function findSandboxParagraphAnchor(
         return false;
     };
 
-    if (isWidgetDoc()) return null;
-
     const ignoredSelector =
         'script, style, template, noscript, svg, header, nav, footer, dialog, details:not([open]), .ti-sbx-media-slot, .compat-native-media-slot, .cg-container, .image-content, .image-modal, .settings-panel, .settings-drawer, .stthink-root, .stthink, .modern-dark-log, .reasoning, [data-reasoning], .tipsy-reader-widget, [class*="cover-layer"], [class*="lightbox"], [class*="modal"]';
+
+    const readerSelector = '.reading-content, .tipsy-reader-prose, article, [role="article"]';
+    const excerpt = anchor?.kind === 'paragraph' ? anchor.excerpt : anchor?.kind === 'marker' ? anchor.token : '';
+    if (excerpt && (anchor?.kind === 'marker' || loose(excerpt).length >= 6) && body.querySelector?.(readerSelector)) {
+        const needle = norm(excerpt), relaxed = loose(excerpt);
+        let best: Element | null = null, shortest = Infinity;
+        for (const root of Array.from(body.querySelectorAll(readerSelector))) {
+            if (!root.querySelectorAll) continue;
+            for (const el of Array.from(root.querySelectorAll('p, blockquote, li, div, section, span'))) {
+                if (el.closest?.(ignoredSelector + ', ' + interactiveControlSelector) || el.querySelector?.(ignoredSelector + ', ' + interactiveControlSelector)) continue;
+                const text = el.textContent || '';
+                if (text.length >= shortest || !(norm(text).includes(needle) || relaxed && loose(text).includes(relaxed)) || isHostile(el)) continue;
+                const rect = el.getBoundingClientRect?.();
+                if (rect && (!rect.width || !rect.height)) continue;
+                best = el; shortest = text.length;
+            }
+        }
+        if (best) {
+            const block = best.closest?.('p, blockquote, li, div, section');
+            return block && block !== body && !block.matches(readerSelector) ? block : best;
+        }
+    }
+    if (options?.readerOnly || isWidgetDoc()) return null;
 
     const bodyHeight = typeof (body as { getBoundingClientRect?: () => { height: number } }).getBoundingClientRect === 'function'
         ? body.getBoundingClientRect().height
@@ -406,6 +431,8 @@ export function installSandboxMediaBridge(
     reportMounted: (keys: string[]) => void,
     invokeAction: (key: string, action: string) => Promise<unknown>,
     reportHeight: () => void,
+    makeStack:typeof import('../plugins/native/photo-stack').createPhotoStack,
+    groupsFor:typeof import('../plugins/native/photo-stack').photoGroups,
 ) {
     type SlotNode = {
         slot: SandboxMediaPayload;
@@ -414,6 +441,7 @@ export function installSandboxMediaBridge(
 
     const blobUrls = new Map<string, { mediaId: string; url: string }>();
     const activeNodes = new Map<string, SlotNode>();
+    const stacks=new Map<string,ReturnType<typeof makeStack>>();
     let latestSlots: SandboxMediaPayload[] = [];
     let pendingSlots: SandboxMediaPayload[] | null = null;
     let lastMountedSig = '';
@@ -431,6 +459,7 @@ export function installSandboxMediaBridge(
         style.setAttribute('data-tipsy-media-style', '1');
         style.textContent = `
 .ti-sbx-media-slot { display: block; width: 100%; max-width: 100%; margin: 0.75em 0; text-indent: 0; box-sizing: border-box; font: 500 13.5px/1.35 system-ui, -apple-system, sans-serif; }
+.ti-sbx-media-slot[slot] .ti-sbx-darkroom { aspect-ratio:3/2 !important; }
 .ti-sbx-darkroom { position: relative; isolation: isolate; width: 100%; margin: 0; overflow: hidden; background-color: #1c1713; color: #faf3e3; border-radius: 12px; border: 1px solid rgba(232, 184, 109, 0.22); box-shadow: 0 14px 36px -16px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 228, 174, 0.1); }
 .ti-sbx-corners { position: absolute; inset: 7px; pointer-events: none; z-index: 1; opacity: 0.6; background: linear-gradient(#e8b86d, #e8b86d) 0 0 / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 0 / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 0 / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 0 / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 100% / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 100% / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 100% / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 100% / 1.25px 10px no-repeat; }
 .ti-sbx-darkroom img { position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; object-fit: contain; opacity: 0; filter: blur(8px); transform: scale(1.015); transition: opacity 0.44s ease-out, filter 0.44s ease-out, transform 0.44s ease-out; }
@@ -541,7 +570,7 @@ export function installSandboxMediaBridge(
                 if (openToolKeys.has(slot.key)) {
                     openToolKeys.delete(slot.key);
                     syncDock();
-                }
+                } else trigger('lightbox');
             });
             figure.appendChild(img);
         }
@@ -580,7 +609,7 @@ export function installSandboxMediaBridge(
             }
             if (slot.takeCount > 1) {
                 const badge = document.createElement('span');
-                badge.textContent = `${slot.takeIndex + 1}/${slot.takeCount}`;
+                badge.textContent = `Take ${slot.takeIndex + 1}/${slot.takeCount}`;
                 dockToggle.appendChild(badge);
             }
         };
@@ -604,7 +633,7 @@ export function installSandboxMediaBridge(
         if (slot.takeCount > 1) {
             addBtn('‹', '上一帧', 'previous');
             const counter = document.createElement('span');
-            counter.textContent = `${slot.takeIndex + 1}/${slot.takeCount}`;
+            counter.textContent = `Take ${slot.takeIndex + 1}/${slot.takeCount}`;
             tools.appendChild(counter);
             addBtn('›', '下一帧', 'next');
         }
@@ -612,11 +641,12 @@ export function installSandboxMediaBridge(
         addBtn('收为书签', '折叠为页边琥珀胶片签', 'bookmark');
         if (slot.canStage) addBtn('设为舞台', '将此帧设为本幕背景舞台', 'stage');
         if (slot.blob) addBtn('保存', '保存原图', 'save');
+        if (slot.canDelete) addBtn('删除', '删除插图', 'delete');
 
         syncDock();
         dock.appendChild(dockToggle);
         dock.appendChild(tools);
-        figure.appendChild(dock);
+        if (!slot.waiting) figure.appendChild(dock);
         wrapper.appendChild(figure);
         return wrapper;
     };
@@ -624,20 +654,23 @@ export function installSandboxMediaBridge(
     const syncMount = () => {
         if (!document.body) return;
         const mountedKeys: string[] = [];
-        for (let i = latestSlots.length - 1; i >= 0; i--) {
-            const slot = latestSlots[i];
+        const active=new Set<string>();
+        for (const group of groupsFor(latestSlots).reverse()) {
+            const slot=group[0];
             const entry = activeNodes.get(slot.key);
             if (!entry) continue;
             const after = findAnchor(document, slot.anchor);
+            let wrapper=entry.wrapper;
             if (after && after.parentNode) {
-                if (!entry.wrapper.isConnected || after.nextElementSibling !== entry.wrapper) {
-                    after.after(entry.wrapper);
-                }
-                mountedKeys.unshift(slot.key);
-            } else if (entry.wrapper.isConnected) {
-                entry.wrapper.remove();
+                if(group.length>1){const id=slot.sceneGroup!,stack=stacks.get(id)??makeStack(document,!!slot.list);stacks.set(id,stack);active.add(id);stack.host.className='ti-sbx-media-slot';stack.update(group.map(item=>({key:item.key,node:activeNodes.get(item.key)!.wrapper,ready:item.status==='ready'})),!!slot.list);wrapper=stack.host;}
+                else {wrapper.inert=false;wrapper.removeAttribute('slot');}
+                if(after.nextElementSibling!==wrapper)after.after(wrapper);
+                mountedKeys.unshift(...group.map(item=>item.key));
+            } else {
+                for(const item of group)activeNodes.get(item.key)?.wrapper.remove();
             }
         }
+        for(const [id,stack] of stacks)if(!active.has(id)){stack.host.remove();stacks.delete(id);}
         const sig = mountedKeys.join('|');
         if (sig !== lastMountedSig) {
             lastMountedSig = sig;
@@ -654,7 +687,7 @@ export function installSandboxMediaBridge(
             if (!latestSlots.length) return;
             const relevant = records.some((record) => {
                 const target = record.target as HTMLElement | null;
-                return target && !target.closest?.('.ti-sbx-media-slot') && !target.hasAttribute?.('data-tipsy-media-style');
+                return target && !target.closest?.('.ti-sbx-media-slot') && !target.hasAttribute?.('data-tipsy-media-style') && [...record.addedNodes, ...record.removedNodes].some(node => !(node as Element).classList?.contains('ti-sbx-media-slot'));
             });
             if (!relevant || raf) return;
             raf = requestAnimationFrame(() => {

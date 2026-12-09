@@ -1,4 +1,5 @@
 import type { CharacterVisualAsset, CharacterVisualEntry, MediaRef } from '../../../packages/plugin-sdk/index.js';
+import { hasBareExposure, resolveContentMode, type ContentMode } from '../../../packages/plugin-sdk/lumina-content';
 import type { StoryGallery } from '../../core/gallery-types';
 import type { NormalizedCharacterCard, NormalizedLorebook, RegexScriptRule } from '../../types';
 
@@ -50,6 +51,11 @@ const NON_IMAGE_HOST_RE = /(?:fonts\.googleapis\.com|w3\.org|discord\.com|api\.o
 const NON_IMAGE_EXT_RE = /\.(?:js|mjs|css|mp3|wav|ogg|mp4|webm|json|md|html|svg)(?:$|[?#])/i;
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|avif)(?:$|[?#])/i;
 const PRIVATE_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
+type VisualContentMode = ContentMode | boolean;
+const isFiltered = (value: string, mode: VisualContentMode) => {
+    const contentMode = resolveContentMode(mode);
+    return contentMode === 'sfw' ? NSFW_RE.test(value) : contentMode === 'suggestive' && hasBareExposure(decodeSafe(value).replace(/[_/]+/g, ' '));
+};
 
 function hash36(input: string): string {
     let h1 = 0x811c9dc5;
@@ -66,10 +72,10 @@ function compactName(name: string): string {
     return name.replace(/\s+/g, '').trim();
 }
 
-function isSafeHttpImageUrl(raw: string, allowNoExt = false): boolean {
+function isSafeHttpImageUrl(raw: string, nsfwMode: VisualContentMode, allowNoExt = false): boolean {
     if (!raw || raw.length > 1000) return false;
     if (/\$1|\$\{|['"]\s*\+|\+\s*['"]|\{[^}]*\|[^}]*\}/.test(raw)) return false;
-    if (NSFW_RE.test(raw) || CHIBI_OR_UI_RE.test(raw)) return false;
+    if (isFiltered(raw, nsfwMode) || CHIBI_OR_UI_RE.test(raw)) return false;
     let parsed: URL;
     try {
         parsed = new URL(raw);
@@ -116,10 +122,10 @@ function collectRegexScripts(card: NormalizedCharacterCard): { scriptName: strin
     return out;
 }
 
-function collectScriptContents(card: NormalizedCharacterCard): { name: string; content: string; findRegex?: string }[] {
+function collectScriptContents(card: NormalizedCharacterCard, nsfwMode: VisualContentMode): { name: string; content: string; findRegex?: string }[] {
     const out: { name: string; content: string; findRegex?: string }[] = [];
     for (const s of collectRegexScripts(card)) {
-        if (NSFW_RE.test(s.scriptName)) continue;
+        if (isFiltered(s.scriptName, nsfwMode)) continue;
         out.push({ name: s.scriptName, content: s.replaceString, ...(s.findRegex ? { findRegex: s.findRegex } : {}) });
     }
     const th = card.extensions?.tavern_helper as Record<string, unknown> | undefined;
@@ -129,7 +135,7 @@ function collectScriptContents(card: NormalizedCharacterCard): { name: string; c
             const rec = s as Record<string, unknown>;
             const name = String(rec.name ?? '');
             const content = typeof rec.content === 'string' ? rec.content : '';
-            if (content && !NSFW_RE.test(name)) out.push({ name, content });
+            if (content && !isFiltered(name, nsfwMode)) out.push({ name, content });
         }
     }
     return out;
@@ -222,6 +228,7 @@ function buildCharacterEntities(
     card: NormalizedCharacterCard,
     books: (NormalizedLorebook | null | undefined)[],
     scripts: { name: string; content: string; findRegex?: string }[],
+    nsfwMode: VisualContentMode,
 ): InternalEntity[] {
     const entities: InternalEntity[] = [];
 
@@ -276,7 +283,7 @@ function buildCharacterEntities(
     const seenEntries = new Set<string>();
     for (const book of books) {
         for (const entry of book?.entries ?? []) {
-            if (entry.disabled || NSFW_RE.test(entry.comment) || entry.keys.some((k) => NSFW_RE.test(k))) continue;
+            if (entry.disabled || isFiltered(entry.comment, nsfwMode) || entry.keys.some(key => isFiltered(key, nsfwMode))) continue;
             const entryDedupKey = `${entry.comment.trim()}|${entry.keys.join(',')}|${entry.content.slice(0, 120)}`;
             if (seenEntries.has(entryDedupKey)) continue;
             seenEntries.add(entryDedupKey);
@@ -411,6 +418,7 @@ function buildCharacterEntities(
 function collectJsAssets(
     scripts: { name: string; content: string }[],
     entities: InternalEntity[],
+    nsfwMode: VisualContentMode,
 ): CandidateAsset[] {
     const candidates: CandidateAsset[] = [];
 
@@ -440,7 +448,7 @@ function collectJsAssets(
                         const cap = Math.min(ent.count, 6);
                         for (let i = 1; i <= cap; i++) {
                             const url = `${primaryBase}${slug}_${i}.jpg`;
-                            if (!isSafeHttpImageUrl(url)) continue;
+                            if (!isSafeHttpImageUrl(url, nsfwMode)) continue;
                             candidates.push({
                                 url,
                                 ...(hasPngBackup ? { fallbackUrls: [`${primaryBase}${slug}_${i}.png`] } : {}),
@@ -453,7 +461,7 @@ function collectJsAssets(
                     } else if (hasDailySuffix) {
                         const effectiveSlug = altSlugMap.get(slug) ?? slug;
                         const url = `${primaryBase}${effectiveSlug}_daily.png`;
-                        if (isSafeHttpImageUrl(url)) {
+                        if (isSafeHttpImageUrl(url, nsfwMode)) {
                             candidates.push({
                                 url,
                                 label: `${ent.canonical} daily`,
@@ -471,16 +479,16 @@ function collectJsAssets(
             for (const m of content.matchAll(relImgRe)) {
                 const relFile = m[2];
                 if (/^\.(?:png|jpe?g|webp)$/i.test(relFile) || /^_(?:daily|q)\./i.test(relFile)) continue;
-                if (NSFW_RE.test(relFile) || CHIBI_OR_UI_RE.test(relFile)) continue;
+                if (isFiltered(relFile, nsfwMode) || CHIBI_OR_UI_RE.test(relFile)) continue;
 
                 const idx = m.index ?? 0;
                 const contextBefore = content.slice(Math.max(0, idx - 140), idx);
                 const keyMatches = [...contextBefore.matchAll(/(['"]?)([A-Za-z0-9_\u4e00-\u9fa5]{1,18})\1\s*:/g)];
                 const tags = keyMatches.slice(-3).map((km) => km[2]).filter(Boolean);
-                if (tags.some((t) => NSFW_RE.test(t) || CHIBI_OR_UI_RE.test(t))) continue;
+                if (tags.some((t) => isFiltered(t, nsfwMode) || CHIBI_OR_UI_RE.test(t))) continue;
 
                 const url = `${primaryBase}${relFile}`;
-                if (!isSafeHttpImageUrl(url)) continue;
+                if (!isSafeHttpImageUrl(url, nsfwMode)) continue;
                 const isPortrait = /立绘|daily|日常|portrait/i.test(relFile) || tags.some((t) => /日常|制服|外出|舞蹈服|highschool|adult/i.test(t));
                 const isOpening = /开场/.test(relFile);
                 candidates.push({
@@ -494,7 +502,7 @@ function collectJsAssets(
 
         // 3d: Direct HTTP(S) image literals inside script
         for (const m of content.matchAll(/https?:\/\/[^\s"'`<>\)\]]+\.(?:png|jpe?g|webp)(?:\?[^\s"'`<>\)\]]*)?/gi)) {
-            if (isSafeHttpImageUrl(m[0])) {
+            if (isSafeHttpImageUrl(m[0], nsfwMode)) {
                 candidates.push({ url: m[0], tags: [], confidence: 0.88 });
             }
         }
@@ -503,15 +511,17 @@ function collectJsAssets(
     return candidates;
 }
 
-function collectMarkdownAndHtmlAssets(texts: string[]): CandidateAsset[] {
+function collectMarkdownAndHtmlAssets(texts: string[], nsfwMode: VisualContentMode): CandidateAsset[] {
     const candidates: CandidateAsset[] = [];
+    const rejected = new Set<string>();
     for (const text of texts) {
         if (!text) continue;
         // Markdown links/images: ![label](url) or [label](url)
         for (const m of text.matchAll(/!?\[([^\]]{1,80})\]\((https?:\/\/[^\s)"']+)\)/g)) {
             const rawLabel = m[1].trim();
             const url = m[2].trim();
-            if (!isSafeHttpImageUrl(url)) continue;
+            if (resolveContentMode(nsfwMode) === 'suggestive' && isFiltered(rawLabel, nsfwMode)) { rejected.add(url); continue; }
+            if (!isSafeHttpImageUrl(url, nsfwMode)) continue;
             const tags = [...rawLabel.matchAll(/[（(]([^）)]{1,20})[）)]/g)].map((t) => t[1].trim());
             const cleanLabel = rawLabel.replace(/[（(][^）)]*[）)]/g, '').trim();
             candidates.push({
@@ -525,12 +535,17 @@ function collectMarkdownAndHtmlAssets(texts: string[]): CandidateAsset[] {
         // HTML <img> tags
         for (const m of text.matchAll(/<img\b[^>]*\bsrc\s*=\s*(["'])(https?:\/\/[^"']+)\1[^>]*>/gi)) {
             const url = m[2].trim();
-            if (!isSafeHttpImageUrl(url)) continue;
+            if (!isSafeHttpImageUrl(url, nsfwMode)) continue;
             const alt = /\balt\s*=\s*(["'])([^"']{1,60})\1/i.exec(m[0])?.[2]?.trim();
             const backup = /\bdata-backup\s*=\s*(["'])(https?:\/\/[^"']+)\1/i.exec(m[0])?.[2]?.trim();
+            if (alt && resolveContentMode(nsfwMode) === 'suggestive' && isFiltered(alt, nsfwMode)) {
+                rejected.add(url);
+                if (backup) rejected.add(backup);
+                continue;
+            }
             candidates.push({
                 url,
-                ...(backup && isSafeHttpImageUrl(backup) ? { fallbackUrls: [backup] } : {}),
+                ...(backup && isSafeHttpImageUrl(backup, nsfwMode) ? { fallbackUrls: [backup] } : {}),
                 ...(alt ? { label: alt } : {}),
                 tags: [],
                 confidence: 0.90,
@@ -538,12 +553,12 @@ function collectMarkdownAndHtmlAssets(texts: string[]): CandidateAsset[] {
         }
         // Bare HTTP(S) image URLs
         for (const m of text.matchAll(/https?:\/\/[^\s"'`<>\)\]]+\.(?:png|jpe?g|webp)(?:\?[^\s"'`<>\)\]]*)?/gi)) {
-            if (isSafeHttpImageUrl(m[0])) {
+            if (isSafeHttpImageUrl(m[0], nsfwMode)) {
                 candidates.push({ url: m[0], tags: [], confidence: 0.85 });
             }
         }
     }
-    return candidates;
+    return candidates.filter(candidate => !candidate.url || !rejected.has(candidate.url));
 }
 
 const SFW_ARRAY_DISALLOW_KEY_RE = /(?:nsfw|r18|只在色情|色情场景(?:时)?可用|色情专用|成人|h图)/i;
@@ -552,6 +567,7 @@ function collectTemplatePicAssets(
     scripts: { name: string; content: string; findRegex?: string }[],
     texts: string[],
     books: (NormalizedLorebook | null | undefined)[],
+    nsfwMode: VisualContentMode,
 ): CandidateAsset[] {
     const templates: { prefix: string; suffix: string }[] = [];
     const seenTpl = new Set<string>();
@@ -562,7 +578,7 @@ function collectTemplatePicAssets(
             if (idx <= 0 || rawTpl.indexOf('$1', idx + 2) !== -1) continue;
             const prefix = rawTpl.slice(0, idx);
             const suffix = rawTpl.slice(idx + 2);
-            if (!isSafeHttpImageUrl(`${prefix}SFW/sample1${suffix}`)) continue;
+            if (!isSafeHttpImageUrl(`${prefix}SFW/sample1${suffix}`, nsfwMode)) continue;
             const tplKey = `${prefix}|${suffix}`;
             if (seenTpl.has(tplKey)) continue;
             seenTpl.add(tplKey);
@@ -580,19 +596,20 @@ function collectTemplatePicAssets(
             .replace(/\{\{roll\s*:\s*d\d+\}\}/gi, '1')
             .trim()
             .replace(/^\/+|\/+$/g, '');
-        if (!resolved || NSFW_RE.test(resolved) || /\bNSFW\b/i.test(resolved) || CHIBI_OR_UI_RE.test(resolved)) return;
+        if (!resolved || isFiltered(resolved, nsfwMode) || CHIBI_OR_UI_RE.test(resolved)) return;
+        const marked = SFW_ARRAY_DISALLOW_KEY_RE.test(keyHint) || NSFW_RE.test(resolved);
         const normalized =
-            !/^SFW\//i.test(resolved) && (/sfw/i.test(keyHint) || usesSfwDir)
+            !marked && !/^SFW\//i.test(resolved) && (/sfw/i.test(keyHint) || usesSfwDir)
                 ? `SFW/${resolved}`
                 : resolved;
         const encoded = normalized.split('/').map((seg) => encodeURIComponent(seg)).join('/');
         const isNeutral = /通常|日常|微笑|高兴|正常|立绘|portrait/i.test(normalized);
         const confidence = isNeutral ? 0.95 : baseConfidence;
-        const tags = isNeutral ? ['portrait', 'sfw'] : ['sfw'];
+        const tags = [...(isNeutral ? ['portrait'] : []), marked ? 'nsfw' : 'sfw'];
         const label = normalized.replace(/^SFW\//i, '');
         for (const { prefix, suffix } of templates) {
             const url = `${prefix}${encoded}${suffix}`;
-            if (seenUrls.has(url) || !isSafeHttpImageUrl(url)) continue;
+            if (seenUrls.has(url) || !isSafeHttpImageUrl(url, nsfwMode)) continue;
             seenUrls.add(url);
             candidates.push({ url, label, tags, confidence });
         }
@@ -608,16 +625,17 @@ function collectTemplatePicAssets(
     const seenBookEntries = new Set<string>();
     for (const book of books) {
         for (const entry of book?.entries ?? []) {
-            if (entry.disabled || NSFW_RE.test(entry.comment)) continue;
+            if (entry.disabled || isFiltered(entry.comment, nsfwMode)) continue;
             const dedupKey = `${entry.comment.trim()}|${entry.keys.join(',')}|${entry.content.slice(0, 120)}`;
             if (seenBookEntries.has(dedupKey)) continue;
             seenBookEntries.add(dedupKey);
 
             const extractArrayItems = (arrKey: string, items: string[]) => {
-                if (SFW_ARRAY_DISALLOW_KEY_RE.test(arrKey)) return;
-                if (!/sfw|图片|插画|立绘|cg|portrait/i.test(arrKey)) return;
+                const marked = SFW_ARRAY_DISALLOW_KEY_RE.test(arrKey);
+                const mode = resolveContentMode(nsfwMode);
+                if (mode === 'suggestive' && isFiltered(arrKey, nsfwMode) || (marked ? mode === 'sfw' : !/sfw|图片|插画|立绘|cg|portrait/i.test(arrKey))) return;
                 const safeItems = items.filter(
-                    (item) => typeof item === 'string' && !NSFW_RE.test(item) && !/\bNSFW\b/i.test(item),
+                    (item) => typeof item === 'string' && !isFiltered(item, nsfwMode),
                 );
                 safeItems.sort((a, b) => {
                     const na = /通常|日常|微笑|高兴|正常|立绘|portrait/i.test(a) ? 0 : 1;
@@ -652,7 +670,7 @@ function collectTemplatePicAssets(
     return candidates;
 }
 
-function collectExtensionObjectAssets(card: NormalizedCharacterCard): CandidateAsset[] {
+function collectExtensionObjectAssets(card: NormalizedCharacterCard, nsfwMode: VisualContentMode): CandidateAsset[] {
     const candidates: CandidateAsset[] = [];
     const ext = card.extensions;
     if (!ext || typeof ext !== 'object') return candidates;
@@ -671,7 +689,7 @@ function collectExtensionObjectAssets(card: NormalizedCharacterCard): CandidateA
                 typeof rec.cn === 'string' ? rec.cn :
                     typeof rec.character === 'string' ? rec.character : '';
         for (const [k, v] of Object.entries(rec)) {
-            if (typeof v === 'string' && IMAGE_FIELDS.has(k.toLowerCase()) && isSafeHttpImageUrl(v, true)) {
+            if (typeof v === 'string' && IMAGE_FIELDS.has(k.toLowerCase()) && isSafeHttpImageUrl(v, nsfwMode, true)) {
                 candidates.push({
                     url: v,
                     label: ownerName ? `${ownerName} ${k}` : k,
@@ -753,6 +771,7 @@ function sanitizeSettingText(raw: string): string {
 export function extractWorldVisualBaseline(
     card: NormalizedCharacterCard,
     books: (NormalizedLorebook | null | undefined)[],
+    nsfwMode: VisualContentMode = false,
 ): { worldContext?: string; inferredStyle: string } {
     const snippets: string[] = [];
     const pushSnippet = (raw: string, maxLen: number) => {
@@ -768,7 +787,7 @@ export function extractWorldVisualBaseline(
     const seenEntries = new Set<string>();
     for (const book of books) {
         for (const entry of book?.entries ?? []) {
-            if (entry.disabled || NSFW_RE.test(entry.comment)) continue;
+            if (entry.disabled || isFiltered(entry.comment, nsfwMode)) continue;
             if (!WORLD_ENTRY_COMMENT_RE.test(entry.comment) && !WORLD_ENTRY_COMMENT_RE.test(entry.content.slice(0, 80))) {
                 continue;
             }
@@ -828,10 +847,11 @@ export function buildCardVisualIndex(
     card: NormalizedCharacterCard,
     books: (NormalizedLorebook | null | undefined)[],
     gallery: StoryGallery | null,
+    nsfwMode: VisualContentMode = false,
 ): CardVisualIndex {
     const galleryFiles = (gallery?.files ?? []).filter((f) => /\.(?:png|jpe?g|webp)$/i.test(f));
-    const scripts = collectScriptContents(card);
-    const entities = buildCharacterEntities(card, books, scripts);
+    const scripts = collectScriptContents(card, nsfwMode);
+    const entities = buildCharacterEntities(card, books, scripts, nsfwMode);
 
     // Collect remote candidates from all card surfaces (deduped worldbook entries)
     const texts: string[] = [
@@ -842,7 +862,7 @@ export function buildCardVisualIndex(
     const seenTextEntries = new Set<string>();
     for (const book of books) {
         for (const entry of book?.entries ?? []) {
-            if (entry.disabled || NSFW_RE.test(entry.comment)) continue;
+            if (entry.disabled || isFiltered(entry.comment, nsfwMode)) continue;
             const key = `${entry.comment.trim()}|${entry.keys.join(',')}|${entry.content.slice(0, 120)}`;
             if (seenTextEntries.has(key)) continue;
             seenTextEntries.add(key);
@@ -851,10 +871,10 @@ export function buildCardVisualIndex(
     }
 
     const rawCandidates: CandidateAsset[] = [
-        ...collectExtensionObjectAssets(card),
-        ...collectJsAssets(scripts, entities),
-        ...collectTemplatePicAssets(scripts, texts, books),
-        ...collectMarkdownAndHtmlAssets(texts),
+        ...collectExtensionObjectAssets(card, nsfwMode),
+        ...collectJsAssets(scripts, entities, nsfwMode),
+        ...collectTemplatePicAssets(scripts, texts, books, nsfwMode),
+        ...collectMarkdownAndHtmlAssets(texts, nsfwMode),
     ];
 
     // Deduplicate remote candidates by URL, preserving highest confidence & boundTo
@@ -874,7 +894,8 @@ export function buildCardVisualIndex(
     }
 
     // Build local StoryGallery suffix map (mirrors gallery-runtime.ts)
-    const cleanGallery = galleryFiles.filter((f) => !NSFW_RE.test(f) && !CHIBI_OR_UI_RE.test(f));
+    const eligibleGallery = galleryFiles.filter(file => !isFiltered(file, nsfwMode));
+    const cleanGallery = eligibleGallery.filter(file => !CHIBI_OR_UI_RE.test(file));
     const suffixes = new Map<string, string | null>();
     for (const file of cleanGallery) {
         const parts = file.split('/');
@@ -949,6 +970,7 @@ export function buildCardVisualIndex(
                     ref,
                     ...(c.label ? { label: c.label } : {}),
                     ...(c.tags.length ? { tags: c.tags } : {}),
+                    ...(c.localGalleryPath ? { localGalleryPath: c.localGalleryPath } : {}),
                     confidence: c.confidence,
                     origin: c.localGalleryPath ? 'local-gallery' : 'remote-card',
                 });
@@ -978,6 +1000,7 @@ export function buildCardVisualIndex(
                 ref,
                 ...(c.label ? { label: c.label } : {}),
                 ...(c.tags.length ? { tags: c.tags } : {}),
+                ...(c.localGalleryPath ? { localGalleryPath: c.localGalleryPath } : {}),
                 confidence: bestScore,
                 origin: c.localGalleryPath ? 'local-gallery' : 'remote-card',
             });
@@ -1027,14 +1050,14 @@ export function buildCardVisualIndex(
         });
     }
 
-    const { worldContext, inferredStyle } = extractWorldVisualBaseline(card, books);
+    const { worldContext, inferredStyle } = extractWorldVisualBaseline(card, books, nsfwMode);
     const fingerprint = hash36(`${card.id}:${card.name}:${gallery?.version ?? ''}:${books.length}:${scripts.length}`);
     return {
         characterId: card.id,
         fingerprint,
         people: [...people].slice(0, 128),
         profiles,
-        gallery: galleryFiles.slice(0, 256),
+        gallery: eligibleGallery.slice(0, 256),
         characters: characters.slice(0, 48),
         assetsById,
         worldContext,
@@ -1046,12 +1069,13 @@ export function getCardVisualIndex(
     card: NormalizedCharacterCard,
     books: (NormalizedLorebook | null | undefined)[],
     gallery: StoryGallery | null,
+    nsfwMode: VisualContentMode = false,
 ): CardVisualIndex {
-    const key = `${card.id}:${gallery?.version ?? ''}:${books.length}:${card.regexScripts?.length ?? 0}`;
+    const key = `${card.id}:${gallery?.version ?? ''}:${books.length}:${card.regexScripts?.length ?? 0}:${resolveContentMode(nsfwMode)}`;
     const cached = indexCache.get(key);
     if (cached) return cached;
 
-    const index = buildCardVisualIndex(card, books, gallery);
+    const index = buildCardVisualIndex(card, books, gallery, nsfwMode);
     if (indexCache.size >= 8) {
         const oldest = indexCache.keys().next().value;
         if (oldest !== undefined) indexCache.delete(oldest);

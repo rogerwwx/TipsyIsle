@@ -18,7 +18,7 @@ import { batchReactiveUpdates } from '../reactive-store';
 import { scopedVariableStore, registerAssetVariableAccess } from '../scoped-variable-store';
 import type { RouteAddress } from '../../../packages/plugin-sdk/index.js';
 import { resetCompatibilityBranch } from '../../compatibility/runtime-client';
-import { getActivePreset, getActiveCharacter } from './library';
+import { getActivePreset, getActiveCharacter, getActivePersona } from './library';
 import { schedulePreview, invalidateTemplateEnvironment } from './prompt';
 import { openArchivedChat } from './sessions';
 
@@ -32,7 +32,7 @@ export function readNativeStory() {
     const state = workspaceStore.getState();
     if (state.sessionKind === 'free') return { ...trackNativeStory('', 0, [], undefined, false), route: null };
     const view = trackNativeStory(state.activeChatId, state.branchEpoch ?? 0, getActiveChatMessages(state), state.nativePluginRoute, isNativeStoryBusy(state));
-    return { ...view, get route() {
+    return { ...view, persona: getActivePersona(state), chatMetadata: state.chatMetadata, get route() {
         let i = view.path.length;
         while (i && !settled(view.path[i - 1])) i--;
         return activeAddress(state.activeChatId, state.messages, view.path[i - 1]);

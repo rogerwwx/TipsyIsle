@@ -7,6 +7,9 @@ import { findUpdateMarkupBlocks } from './mvu-markup';
 import { mvuJsonValue } from './mvu-values';
 import type { NormalizedCharacterCard, NormalizedLorebook } from '../types';
 
+export interface InitialVariableBook { name: string; entries: { comment: string; content: string }[] }
+export const isInitialVariableEntry = (entry: { comment: string }) => /\[initvar\]/i.test(entry.comment);
+
 const merge = (target: Record<string, any>, source: Record<string, any>) => _.mergeWith(target, source, (_a: any, b: any) => Array.isArray(b) ? structuredClone(b) : undefined);
 function parseInitial(text: string, label: string): Record<string, any> {
     const initial = findUpdateMarkupBlocks(text, 'initial');
@@ -31,7 +34,7 @@ function parseInitial(text: string, label: string): Record<string, any> {
 
 /** Prepare all books before mutating the caller. Existing top-level values win;
  * entries inside one book deep-merge with replacement (not merging) of arrays. */
-export function loadMvuInitialVariables(variables: Record<string, any>, books: NormalizedLorebook[], substitute: (text: string) => string = text => text): boolean {
+export function loadMvuInitialVariables(variables: Record<string, any>, books: InitialVariableBook[], substitute: (text: string) => string = text => text): boolean {
     const source = variables.initialized_lorebooks;
     const initialized: Record<string, any[]> = Array.isArray(source) ? Object.fromEntries(source.map(name => [String(name), []]))
         : _.isPlainObject(source) ? structuredClone(source) : {};
@@ -40,7 +43,7 @@ export function loadMvuInitialVariables(variables: Record<string, any>, books: N
     for (const book of books) {
         if (Object.hasOwn(initialized, book.name)) continue;
         const merged: Record<string, any> = {};
-        for (const entry of book.entries) if (/\[initvar\]/i.test(entry.comment)) merge(merged, parseInitial(substitute(entry.content), `${book.name}/${entry.comment}`));
+        for (const entry of book.entries) if (isInitialVariableEntry(entry)) merge(merged, parseInitial(substitute(entry.content), `${book.name}/${entry.comment}`));
         if (Object.keys(merged).length || next.stat_data) next.stat_data = { ...merged, ...next.stat_data };
         Object.defineProperty(initialized, book.name, { value: [], enumerable: true, configurable: true, writable: true });
         changed = true;

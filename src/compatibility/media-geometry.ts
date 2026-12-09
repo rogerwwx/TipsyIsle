@@ -1,6 +1,7 @@
 import type { ProseAnchorSpec } from '../../packages/plugin-sdk/index.js';
 import { hasSubstantialOuterProse, mountMediaSlot } from '../plugins/native/prose-anchor';
 import { findSandboxParagraphAnchor, isInteractiveWidgetDocument } from '../sandbox/sandbox-media-shim';
+import { matchReaderFilm } from './reader-film-anchor';
 
 export interface FilmSpace { key:string; message:string; swipe:string; anchor?:ProseAnchorSpec; ratio:string; folded:boolean }
 
@@ -58,9 +59,12 @@ export function filmGeometry(row:(id:string)=>HTMLElement|undefined, publish:(re
         body: HTMLElement,
         spec: FilmSpace,
     ): { frame: HTMLIFrameElement; doc: Document; after: Element } | null => {
-        if (hasSubstantialOuterProse(body, spec.anchor)) return null;
         const allFrames = Array.from(body.querySelectorAll<HTMLIFrameElement>('iframe.compat-message-frame'));
         if (!allFrames.length) return null;
+        if (hasSubstantialOuterProse(body, spec.anchor, true)) return null;
+        const reader = matchReaderFilm(allFrames, spec.anchor, watchChildDoc);
+        if (reader) return reader;
+        if (hasSubstantialOuterProse(body, spec.anchor)) return null;
         let allLoaded = true;
         const hasAnyMixedFrame = allFrames.some((f) => f.dataset?.blockType === 'mixed');
         const mixedFrames: { frame: HTMLIFrameElement; doc: Document }[] = [];

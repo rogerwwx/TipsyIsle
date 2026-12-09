@@ -31,6 +31,7 @@ Additional standalone dependencies and attributions are listed below. Production
 | `seedrandom` 3.0.5, David Bau | Reproducible pick macros. | `public/licenses/seedrandom.txt`, retaining the MIT license header from `seedrandom.js`. |
 | cyrb53, bryc, 2018 | String hashing in `src/pipeline/content-hash.ts`. | `public/licenses/cyrb53.txt`, retaining the reference file's public-domain statement. This does not imply that the original host's entry structure was copied in full. |
 | QuickJS and quickjs-emscripten 0.32.0 | TipsyIsle plugin sandbox. | `public/licenses/quickjs-emscripten.txt`. |
+| TriviumDB 0.9.4 | Embedded BM25 text index for Windows plugins. | `public/licenses/triviumdb.txt` (Apache-2.0 and upstream NOTICE). |
 | Ajv 8.17.1 and semver 7.7.3 | Plugin manifest and API version validation. | `public/licenses/ajv*.txt` and `public/licenses/semver.txt`. |
 | Cropper.js 1.6.2, Chen Fengyuan | Loaded on demand for the compatibility layer's image crop popup. | `public/licenses/cropperjs.txt` (MIT). |
 

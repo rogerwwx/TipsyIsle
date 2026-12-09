@@ -5,6 +5,7 @@
  */
 /** 标记因追加校正而补齐的旧残缺补丁，避免宽松解析器将原本忽略的内容修复成命令。 */
 const INCOMPLETE_PATCH_MARKER = '<!-- mvu:discard-incomplete-json-patch -->';
+export const UNAPPLIED_MVU_MARKER = '<!-- mvu:unapplied-update -->';
 
 /** 更新块在原文中的 UTF-16 区间，所有结束偏移均不包含对应位置的字符。 */
 export interface UpdateMarkupBlock {
@@ -15,6 +16,10 @@ export interface UpdateMarkupBlock {
     closed: boolean;
     /** 已补齐标签但仍应忽略的旧残缺补丁；其内部原有的闭合补丁单独提取。 */
     discarded?: boolean;
+}
+
+export function mvuUpdateStart(text: string): number {
+    return text.includes(UNAPPLIED_MVU_MARKER) ? scanUpdateMarkup(text).updateStart : 0;
 }
 
 /**
@@ -37,6 +42,7 @@ export function scanUpdateMarkup(input: string) {
     let scalarIndent: number | undefined;
     let lineStart = 0;
     let markupDepth = 0;
+    let updateStart = 0;
     const hasExplicitUpdate = /<(?:updatevariable|variableupdate|update)\b[^>]*>/i.test(input);
     /** 屏蔽半开区间并保留换行；hide 同时从可见负载中隐藏思考区内容。 */
     const mask = (start: number, end: number, hide = false) => {
@@ -116,6 +122,16 @@ export function scanUpdateMarkup(input: string) {
             continue;
         }
         if (char === '<') {
+            const markerEnd = i + UNAPPLIED_MVU_MARKER.length;
+            if (markupDepth === 0 && i === lineStart && input.startsWith(UNAPPLIED_MVU_MARKER, i)
+                && (markerEnd === input.length || input[markerEnd] === '\n' || input.startsWith('\r\n', markerEnd))) {
+                updateStart = markerEnd + (input[markerEnd] === '\r' ? 2 : input[markerEnd] === '\n' ? 1 : 0);
+                i = updateStart - 1;
+                lineStart = updateStart;
+                mode = undefined;
+                pendingData = true;
+                continue;
+            }
             const tag = input
                 .slice(i)
                 .match(
@@ -197,6 +213,7 @@ export function scanUpdateMarkup(input: string) {
         structural: structural.join(''),
         visible: visible.join(''),
         tokens,
+        updateStart,
         tail: { quote, blockComment, reasoning: ignored },
     };
 }

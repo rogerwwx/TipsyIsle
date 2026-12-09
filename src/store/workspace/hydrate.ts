@@ -101,8 +101,8 @@ export async function hydrateWorkspaceFromPlatform(preview = true): Promise<void
     workspaceStore.setState(draft => {
         const guides = draft.characters.filter(isRetiredGuide), presets = draft.presets.filter(isRetiredPreset);
         retired = !!guides.length || !!presets.length || !!draft.inUsePreset && isRetiredPreset(draft.inUsePreset);
-        draft.characters = draft.characters.filter(card => !isRetiredGuide(card));
-        draft.presets = draft.presets.filter(preset => !isRetiredPreset(preset));
+        if (guides.length) draft.characters = draft.characters.filter(card => !isRetiredGuide(card));
+        if (presets.length) draft.presets = draft.presets.filter(preset => !isRetiredPreset(preset));
         if (draft.inUsePreset && isRetiredPreset(draft.inUsePreset)) { draft.activePresetId = ''; draft.inUsePreset = undefined; }
         else if (!draft.inUsePreset && presets.some(preset => preset.id === draft.activePresetId)) draft.activePresetId = '';
         for (const guide of guides) { delete draft.characterWorldbookBindings[guide.id]; delete draft.characterPresetBindings[guide.id]; delete draft.streamDisplayModes[guide.id]; }

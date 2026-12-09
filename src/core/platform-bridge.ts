@@ -102,7 +102,7 @@ export interface CompletionToolCall {
     extra_content?: { google?: { thoughtSignature?: string }; [key: string]: unknown };
 }
 export interface CompletionUsage { promptTokens?: number; outputTokens?: number }
-export interface CompletionCandidate { content: string; reasoning: string; reasoning_signature?: string; tool_calls?: CompletionToolCall[] }
+export interface CompletionCandidate { content: string; reasoning: string; finishReason?: string; reasoning_signature?: string; tool_calls?: CompletionToolCall[] }
 export interface CompletionResult extends CompletionCandidate { candidates?: CompletionCandidate[]; usage?: CompletionUsage }
 function replyText(value: unknown): string {
     if (typeof value === 'string') return value;
@@ -331,6 +331,7 @@ async function readCompletionResponse(response: Response, req: StreamCompletionR
         for (const item of parsed.choices ?? []) if (item.index > 0) {
             const value = alternatives.get(item.index) ?? { content: '', reasoning: '', tools: new Map<number, CompletionToolCall>() };
             const delta = item.delta ?? item.message ?? {};
+            if (item.finish_reason) value.finishReason = item.finish_reason;
             value.content += replyText(delta.content) || replyText(delta.refusal);
             value.reasoning += delta.reasoning_content ?? delta.reasoning ?? '';
             if (delta.reasoning_signature) value.reasoning_signature = (adapt ? '' : value.reasoning_signature ?? '') + delta.reasoning_signature;
@@ -388,7 +389,8 @@ async function readCompletionResponse(response: Response, req: StreamCompletionR
             if (payload?.error) throw new Error(`LLM 接口错误：${getCompletionError(payload.error)}`);
             captureUsage(payload?.usage);
             const choices = Array.isArray(payload?.choices) ? [...payload.choices].sort((a, b) => (a.index ?? 0) - (b.index ?? 0)) : [];
-            const candidates = choices.filter(choice => choice.message).map(choice => candidateFrom(choice.message));
+            const candidates = choices.filter(choice => choice.message).map(choice => ({ ...candidateFrom(choice.message),
+                ...(choice.finish_reason && { finishReason: choice.finish_reason }) }));
             if (!candidates.length && !req.requireReplyText) throw new Error('LLM 接口未返回回复消息');
             const first = withCandidates(candidates, req, choices[0]?.finish_reason, usage);
             if (first.tool_calls?.length) {
@@ -399,7 +401,7 @@ async function readCompletionResponse(response: Response, req: StreamCompletionR
             return first;
         }
         if (!receivedMessage && !req.requireReplyText) throw new Error('LLM 接口未返回回复消息');
-        const first = { content: fullContent, reasoning: fullReasoning, ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
+        const first = { content: fullContent, reasoning: fullReasoning, ...(finishReason && { finishReason }), ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
             ...(toolCalls.size ? { tool_calls: [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, value]) => value) } : {}) };
         const candidates = [first, ...[...alternatives].sort(([a], [b]) => a - b).map(([, { tools, ...value }]) => ({ ...value,
             ...(tools.size ? { tool_calls: [...tools].sort(([a], [b]) => a - b).map(([, tool]) => tool) } : {}) }))];
@@ -481,7 +483,7 @@ async function readCompletionResponse(response: Response, req: StreamCompletionR
             }
         }
         if (!receivedMessage && !req.requireReplyText) throw new Error('LLM 接口未返回回复消息');
-        const first = { content: fullContent, reasoning: fullReasoning, ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
+        const first = { content: fullContent, reasoning: fullReasoning, ...(finishReason && { finishReason }), ...(reasoningSignature ? { reasoning_signature: reasoningSignature } : {}),
             ...(toolCalls.size ? { tool_calls: [...toolCalls.entries()].sort(([a], [b]) => a - b).map(([, value]) => value) } : {}) };
         const candidates = [first, ...[...alternatives].sort(([a], [b]) => a - b).map(([, { tools, ...value }]) => ({ ...value,
             ...(tools.size ? { tool_calls: [...tools].sort(([a], [b]) => a - b).map(([, tool]) => tool) } : {}) }))];
@@ -521,14 +523,22 @@ export const platformStorage = {
         // subsequent explicit reload/recovery from reading the last durable state.
         const task = storageQueue.catch(() => {}).then(async () => {
         const flavor = await detectRuntimeFlavor();
+        let offlineBundle: Record<string, unknown> | null | undefined;
         const read = async (key: string): Promise<any> => {
         if (flavor === 'tauri-native' && window.__TAURI_INTERNALS__?.invoke) {
             return window.__TAURI_INTERNALS__.invoke<unknown>('tipsy_kv_get', { key });
         } else if (flavor === 'local-gateway') {
             return readGatewaySnapshot(key);
         }
-        const bundled = globalThis.localStorage?.getItem(SNAPSHOT_ENVELOPE);
-        if (bundled) return JSON.parse(bundled).snapshots[key];
+        if (offlineBundle === undefined) {
+            const bundled = globalThis.localStorage?.getItem(SNAPSHOT_ENVELOPE);
+            if (bundled) {
+                const snapshots = JSON.parse(bundled).snapshots;
+                if (!snapshots || typeof snapshots !== 'object') throw new Error('保存的快照集合无效');
+                offlineBundle = snapshots;
+            } else offlineBundle = null;
+        }
+        if (offlineBundle) return offlineBundle[key];
         const raw = globalThis.localStorage?.getItem(`${LS_PREFIX}${key}`);
         return raw ? JSON.parse(raw) : null;
         };

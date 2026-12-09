@@ -38,7 +38,7 @@ export function pluginValues(value: unknown): JsonMap {
     return validateJson(value) as JsonMap;
 }
 
-const patchSchema = z.strictObject({ set: z.unknown().optional(), remove: z.array(storageKey).max(100).optional(), operationId: operationId.optional() });
+const patchSchema = z.strictObject({ set: z.unknown().optional(), remove: z.array(storageKey).max(100).optional(), upsert:z.strictObject({key:storageKey,entries:z.array(z.unknown()).min(1)}).optional(), operationId: operationId.optional() });
 export async function applyPluginPatch(bucket: PluginBucket, raw: unknown, generatedId: string): Promise<PluginBucket> {
     const patch = patchSchema.parse(raw) as StoragePatch;
     const id = patch.operationId ?? generatedId;
@@ -46,13 +46,21 @@ export async function applyPluginPatch(bucket: PluginBucket, raw: unknown, gener
     const remove = [...new Set(patch.remove ?? [])].sort();
     const key = (value: any): any => Array.isArray(value) ? value.map(key) : value && typeof value === 'object'
         ? Object.fromEntries(Object.keys(value).sort().map(name => [name, key(value[name])])) : value;
-    const signature = await digest(utf8.encode(JSON.stringify([key(set), remove])), crypto.subtle);
+    const upsert=patch.upsert;
+    if(upsert){validateJson(upsert.entries);if(upsert.entries.some(row=>!row || typeof row!=='object' || Array.isArray(row) || typeof row.id!=='string') || Object.hasOwn(set,upsert.key) || remove.includes(upsert.key))throw new Error('无效的按键更新');}
+    const signature = await digest(utf8.encode(JSON.stringify([key(set), remove, ...(upsert?[key(upsert)]:[])])), crypto.subtle);
     const previous = bucket.operations?.find(item => item[0] === id);
     if (previous) {
         if (previous[1] !== signature) throw new PluginApiError('STORAGE_CONFLICT', '同一操作编号不能用于不同的写入');
         return bucket;
     }
     const values = { ...bucket.values, ...set };
+    if(upsert){
+        const old=values[upsert.key]??[];if(!Array.isArray(old))throw new Error('按键更新需要记录列表');
+        const entries=new Map(old.map(row=>{if(!row||typeof row!=='object'||Array.isArray(row)||typeof row.id!=='string')throw new Error('无效的按键记录');return [row.id,row];}));
+        for(const row of upsert.entries)entries.set(row.id as string,row);
+        values[upsert.key]=[...entries.values()];
+    }
     for (const name of remove) delete values[name];
     pluginValues(values);
     const operations = [...bucket.operations ?? [], [id, signature] as [string, string]].slice(-64);

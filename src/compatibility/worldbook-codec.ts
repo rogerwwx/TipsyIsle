@@ -72,7 +72,7 @@ export function toHelperWorldbook(book: NormalizedLorebook): HelperWorldbookEntr
 }
 
 /** Overlay known edits onto each original entry; vendor fields survive helper updates. */
-export function fromHelperWorldbookEntries(book: NormalizedLorebook, values: unknown[]): NormalizedLorebook {
+export function fromHelperWorldbookEntries(book: NormalizedLorebook, values: unknown[], readEntries?: readonly HelperWorldbookEntry[]): NormalizedLorebook {
     if (!Array.isArray(values)) throw new Error('世界书条目必须是数组');
     const used = new Set<number>();
     const previousEntries = new Map(book.entries.map(entry => [Number(entry.uid), entry]));
@@ -87,7 +87,9 @@ export function fromHelperWorldbookEntries(book: NormalizedLorebook, values: unk
         if (uid === undefined || used.has(uid)) { while (used.has(nextUid) || reserved.has(nextUid)) nextUid++; uid = nextUid++; }
         used.add(uid);
         const previous = value.uid === uid ? previousEntries.get(uid) : undefined;
-        const baseline = previous ? toHelperWorldbookEntry(previous) : undefined;
+        const cached = previous && previousOrder[index] === previous ? readEntries?.[index] : undefined;
+        if (cached && cached === value) return previous!;
+        const baseline = cached ?? (previous ? toHelperWorldbookEntry(previous) : undefined);
         if (previous && previousOrder[index] === previous && _.isEqual(value, baseline)) return previous;
         const data = _.mergeWith({ ...structuredClone(implicitDefaults), name: '', enabled: true, content: '', strategy: { type: 'constant', keys: [], keys_secondary: { logic: 'and_any', keys: [] }, scan_depth: 'same_as_global' },
             position: { type: 'at_depth', role: 'system', depth: 4, order: 100 }, probability: 100, recursion: { prevent_incoming: false, prevent_outgoing: false, delay_until: null },

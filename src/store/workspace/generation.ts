@@ -2,6 +2,7 @@ import { rollbackStateChanges } from '../state-rollback';
 import { diagnosticErrorKind, recordDiagnostic } from '../../core/diagnostics';
 import { NO_PRESET } from '../../core/empty-workspace';
 import { streamLlmCompletion, type CompletionRequestMessage, type CompletionResult, type CompletionToolCall } from '../../core/platform-bridge';
+import { isLocalNetworkAddress, requireLocalNetwork } from '../../core/native-runtime';
 import { hasActiveSPreset, readSPresetConfig, type SPresetOutputPreprocessing } from '../../compatibility/spreset-config';
 import { createSPresetOutputProcessor, hasActiveSPresetOutput } from '../../core/spreset-output-stream';
 import { StorySummaryChannel, summaryContentHash } from '../../pipeline/story-summary';
@@ -10,9 +11,9 @@ import { resolveUseSystemPrompt } from '../../core/prompt-post-process';
 import { runPromptPipelineAsync } from '../../pipeline/pipeline-worker-client';
 import { applyRegexScripts, evaluateMacros, orderedRegexScripts } from '../../pipeline/macro-regex-engine';
 import { analyzeMvuReply } from '../../compatibility/mvu-extra-analysis';
-import { appendMvuRepair, buildMvuRepairTask } from '../../pipeline/mvu-repair';
+import { appendMvuRepair, buildMvuRepairTask, markMvuUpdateUnapplied } from '../../pipeline/mvu-repair';
 import _ from 'lodash';
-import { findUpdateMarkupBlocks } from '../../pipeline/mvu-markup';
+import { findUpdateMarkupBlocks, mvuUpdateStart } from '../../pipeline/mvu-markup';
 import { getSchemaValues } from '../../registry/schema-registry';
 import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
 import { estimateTokenCount, prepareTokenCounter, type TokenizerSelection } from '../../pipeline/token-counter';
@@ -22,7 +23,7 @@ import { activePath, swipeId } from '../chat-tree';
 import type { BranchState } from '../branch-state';
 import { messageRef, settled } from '../../plugins/native/story-port';
 import { nativeGenerationContributions, notifyNativeReplySaved } from '../../plugins/native/host';
-import { notifyCheckpoint } from '../../plugins/native/host';
+import { hasNsfwCheckpointListener, notifyCheckpoint } from '../../plugins/native/host';
 import { closedParagraphs, startGeneration } from '../../plugins/native/checkpoints';
 import { prepareNativePrompt, readNativeAfterScan } from '../../plugins/native/generation-stages';
 import { streamStoryWithNativeTools } from '../../plugins/native/generation-tools';
@@ -30,8 +31,9 @@ import { continueNativeRoute } from '../../plugins/native/route-graph';
 import { applyNativeContributions } from '../../plugins/native/prompt';
 import { tavernEventBus } from '../../sandbox/event-bus';
 import { commandCompatibilityRuntime, publishNativeGenerationProgress, requireCompatibilityRouteReady, saveCompatibilityBeforeRouteChange } from '../../compatibility/runtime-client';
-import type { VariableWrite } from '../../compatibility/contracts';
+import type { RuntimeResult, VariableWrite } from '../../compatibility/contracts';
 import { readMvuCommands, settleMvuWithoutScripts, formatMvuMessageContent } from '../../pipeline/mvu-commands';
+import { isMvuPatchFormatError } from '../../pipeline/mvu-patch';
 import type { AssembledChatMessage, AssembledPromptResult, ChatMessageNode, LorebookEntry, LorebookInsertPosition } from '../../types';
 import type { AssemblePromptInput } from '../../pipeline/prompt-assembler';
 import { enqueuePersistentOperation, waitForReplicaCommit } from '../persistence';
@@ -51,6 +53,11 @@ import { appendChatMessage, messageNotification, clearMessageNotification } from
 import { readNativeStory } from './runtime';
 import { compatibilityRouteAddress, holdCompatibilityRoute } from '../../compatibility/route-address';
 import { commitPromptTask } from './prompt-commit';
+import { activePlugins } from '../../plugins/native/catalog';
+import type { AttachmentSession,AttachmentCandidate } from '../../plugins/native/reply-attachment';
+import { attachmentProviders } from '../../plugins/native/attachment-record';
+
+type StoryStreamResult = CompletionResult & { estimatedOutputTokens?: number; inline?: { candidates: AttachmentCandidate[] } };
 
 let activeAbortController: AbortController | null = null;
 
@@ -70,7 +77,7 @@ export function stopActiveGeneration(): void {
 }
 
 export async function regenerateLastAssistantMessage(): Promise<string> {
-    return sendUserMessageAndGenerate(undefined, 'regenerate');
+    return sendUserMessageAndGenerate(undefined, 'regenerate', true);
 }
 
 /** Explicit reprocessing starts from the preceding state, so additive commands run once. */
@@ -93,7 +100,8 @@ export async function reprocessLastMvuMessage(extraModel = false): Promise<strin
     try {
         let content = target.content;
         if (extraModel) {
-            const last = findUpdateMarkupBlocks(content, 'update').at(-1);
+            const start = mvuUpdateStart(content);
+            const last = findUpdateMarkupBlocks(content, 'update').filter(block => block.start >= start).at(-1);
             if (last) content = content.slice(0, last.start) + content.slice(last.end);
             saveHelperVariables(basis, { type: 'message', message_id: target.floor });
             workspaceStore.setState(draft => {
@@ -105,7 +113,7 @@ export async function reprocessLastMvuMessage(extraModel = false): Promise<strin
             content = await analyzeMvuReply(content, basis, controller.signal, true);
         }
         const before = extraModel ? getScopedVariables('message', { messageId: target.id }) : basis;
-        const result = await commandCompatibilityRuntime('settle', [content, before], getWorkspaceScripts().some(script => script.enabled));
+        const result = await commandCompatibilityRuntime('settle', [content, before], getWorkspaceScripts().some(script => script.enabled), false, controller.signal);
         const variables = result.variables ?? await settleMvuWithoutScripts(before, evaluateMacros(content, {
             userName: state.userName, charName: getActiveCharacter(state).name, variables: structuredClone(before) }),
             (command, error) => setStatusBanner(`MVU 命令 ${command.full_match}：${error instanceof Error ? error.message : String(error)}`));
@@ -160,11 +168,13 @@ export async function prepareMvuRepair(direction = ''): Promise<MvuRepairPreview
     const controller = new AbortController(); activeAbortController = controller;
     workspaceStore.setState({ isGenerating: true });
     try {
-        const block = await analyzeMvuReply(target.content, before, controller.signal, true, { task: buildMvuRepairTask(previous?.stat_data, before.stat_data), direction });
+        const updateStart = mvuUpdateStart(target.content);
+        const originalUnapplied = !!updateStart && !target.content.slice(updateStart).trim();
+        const block = await analyzeMvuReply(target.content, before, controller.signal, true, { task: buildMvuRepairTask(previous?.stat_data, before.stat_data, originalUnapplied), direction });
         controller.signal.throwIfAborted();
         if (!readMvuCommands(block).commands.length) { setStatusBanner('当前变量无需增量校正。'); return; }
         const content = appendMvuRepair(target.content, block);
-        const result = await commandCompatibilityRuntime('settle', [block, before, { strict: true, messageContent: content }], getWorkspaceScripts().some(script => script.enabled));
+        const result = await commandCompatibilityRuntime('settle', [block, before, { strict: true, messageContent: content }], getWorkspaceScripts().some(script => script.enabled), false, controller.signal);
         const variables = result.variables ?? await settleMvuWithoutScripts(before, evaluateMacros(block, {
             userName: state.userName, charName: getActiveCharacter(state).name, variables: structuredClone(before) }), (_command, error) => { throw error; });
         controller.signal.throwIfAborted();
@@ -339,15 +349,31 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
     }
 }
 
-export async function sendUserMessageAndGenerate(userText?: string, generationType: 'normal' | 'regenerate' = 'normal'): Promise<string> {
+export async function sendUserMessageAndGenerate(userText?: string, generationType: 'normal' | 'regenerate' = 'normal', requestLocalAccess = false): Promise<string> {
+    let phaseStarted = performance.now();
+    const finishPhase = (stage: string) => {
+        const now = performance.now(), elapsedMs = Math.round(now - phaseStarted);
+        phaseStarted = now;
+        if (elapsedMs >= 250) recordDiagnostic('生成', '故事预处理', '成功', { stage, elapsedMs });
+    };
     await waitForReplicaCommit();
-    if (workspaceStore.getState().sessionKind === 'free') return generateFreeReply(userText, generationType === 'regenerate');
+    const startingState = workspaceStore.getState();
+    if (startingState.isGenerating) return '';
+    if (requestLocalAccess) {
+        const settings = getSchemaValues();
+        const baseUrl = startingState.sessionKind === 'free' ? getFreeChatConnection(startingState, settings).baseUrl : String(settings['api.custom_url'] ?? '').trim();
+        if (isLocalNetworkAddress(baseUrl)) await requireLocalNetwork(true);
+        const current = workspaceStore.getState();
+        if (current.activeChatId !== startingState.activeChatId || current.isGenerating) return '';
+    }
+    if (startingState.sessionKind === 'free') return generateFreeReply(userText, generationType === 'regenerate');
     if (!getActiveCharacter().id) throw new Error('请先从馆藏选择一个故事。');
     if (workspaceStore.getState().isGenerating) return '';
     requireCompatibilityRouteReady();
     if (generationType === 'regenerate') await saveCompatibilityBeforeRouteChange();
     if (workspaceStore.getState().isGenerating) return '';
     const generationStartedAt = Date.now();
+    finishPhase('等待存档、连接与路线就绪');
     const controller = new AbortController();
     activeAbortController = controller;
     workspaceStore.setState(draft => { draft.isGenerating = true; });
@@ -368,6 +394,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
             catch (error) { if (!(error instanceof TemplateInputChangedError)) throw error; }
         }
         await ensureTemplatePreload();
+        finishPhase('等待已有渲染与模板预载');
         controller.signal.throwIfAborted();
         if (generationType === 'regenerate') {
             const latest = getActiveChatMessages().at(-1);
@@ -394,7 +421,8 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
             restoreMessageSnapshot(latest.parentId);
             workspaceStore.setState({ chatMetadata: originalMetadata });
         }
-        const sent = userText?.trim() ? appendChatMessage('user', userText.trim()) : undefined;
+        const sent = userText?.trim() ? appendChatMessage('user', userText.trim(), controller.signal) : undefined;
+        if (sent) finishPhase('新增楼层、继承变量与快照');
         const pendingMessage = sent ?? getActiveChatMessages().at(-1);
         generationPreparationController = controller;
         if (pendingMessage) {
@@ -403,9 +431,11 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
             clearMessageNotification(pendingMessage.id);
         }
         if (sent) {
+            finishPhase('等待消息事件与分支封存');
             await refreshMessageTemplates(true);
             await commandCompatibilityRuntime('event', ['user_message_rendered', sent.floor]);
         }
+        finishPhase(sent ? '渲染模板与楼层事件' : '恢复路线与消息事件');
         generationNotificationMessage = undefined;
         controller.signal.throwIfAborted();
         const activePresetForGen = getActivePreset();
@@ -414,6 +444,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         extensionGenerationPreparation = controller;
         const prepared = await commandCompatibilityRuntime('beforeGeneration', [generationType], required)
             .finally(() => { if (extensionGenerationPreparation === controller) extensionGenerationPreparation = undefined; });
+        finishPhase('生成前脚本与扩展');
         if (prepared.generationAborted) {
             if (originalLeaf) {
                 const noticeAdded = workspaceStore.getState().activeLeafId !== regeneratedNodes?.find(node => node.id === originalLeaf)?.parentId;
@@ -433,7 +464,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
             persistWorkspace();
             return '';
         }
-        ({ assembled, assemblyInput, nativeContributions } = await prepareStoryPrompt(prepared, generationType, controller));
+        ({ assembled, assemblyInput, nativeContributions } = await prepareStoryPrompt(prepared, generationType, controller, finishPhase));
         if (generationPreparationController === controller) generationPreparationController = undefined;
     } catch (error) {
         if (generationPreparationController === controller) generationPreparationController = undefined;
@@ -524,6 +555,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         replyBase = readBranchState(workspaceStore.getState(), workspaceStore.getState().messages.find(node => node.id === placeholderId)!);
 
         stage = '生成回复';
+        finishPhase('建立回复与分支快照');
         const streamed = await streamStoryReply(controller, state, assembled, assemblyInput, nativeContributions, placeholderId, floor, summaryChannel,
             { apiSource, baseUrl, apiKey, model, schemaVals }, generationStartedAt);
         controller.signal.throwIfAborted();
@@ -539,7 +571,11 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         generationNotificationMessage = placeholderId;
         stage = '触发回复事件与渲染';
         await commandCompatibilityRuntime('settledMessageReceived', [floor]);
-        await tavernEventBus.emit('message_received', workspaceStore.getState().messages.find(message => message.id === placeholderId));
+        const received = workspaceStore.getState().messages.find(message => message.id === placeholderId);
+        if (received?.luminaDirections || received?.nativeAttachments) {
+            const { luminaDirections, nativeAttachments, ...publicMessage } = received;
+            await tavernEventBus.emit('message_received', publicMessage);
+        } else await tavernEventBus.emit('message_received', received);
         await refreshMessageTemplates(true);
         await commandCompatibilityRuntime('event', ['character_message_rendered', floor]);
         resultContent = workspaceStore.getState().messages.find(message => message.id === placeholderId)?.content ?? firstContent;
@@ -629,19 +665,23 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
 }
 
 async function prepareStoryPrompt(prepared: { injections?: AssemblePromptInput['injections']; interceptedHistory?: AssemblePromptInput['interceptedHistory'] },
-    generationType: 'normal' | 'regenerate', controller: AbortController) {
+    generationType: 'normal' | 'regenerate', controller: AbortController, finishPhase: (stage: string) => void) {
     let assembled: AssembledPromptResult;
     let nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>;
     const assemblyInput = createPromptAssemblyInput(prepared.injections);
+    finishPhase('复制本轮提示词输入');
     assemblyInput.interceptedHistory = prepared.interceptedHistory;
     assemblyInput.generationType = generationType;
     const legacyContributions = nativeGenerationContributions(generationType, controller.signal).catch(() => []);
     const stages = await prepareNativePrompt(assemblyInput, generationType, controller.signal);
+    finishPhase('准备原生插件');
     if (stages) assemblyInput.nativePrompt = stages.plan;
     try {
         [assembled, nativeContributions] = await Promise.all([runPromptPipelineAsync(assemblyInput, controller.signal, false, readNativeAfterScan), legacyContributions]);
     } finally { stages?.close(); }
+    finishPhase('世界书、历史、分词与插件组装');
     await commitPromptTask(assembled, assemblyInput, controller.signal);
+    finishPhase('校验并保存提示词状态');
     workspaceStore.setState(draft => { draft.lastAssembledPrompt = assembled; });
     if (assembled.compatibilityWarnings?.length) setStatusBanner(assembled.compatibilityWarnings[0], { kind: 'warning' });
     controller.signal.throwIfAborted();
@@ -695,11 +735,11 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
     assemblyInput: AssemblePromptInput, nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>,
     placeholderId: string, floor: number, summaryChannel: StorySummaryChannel,
     connection: { apiSource: string; baseUrl: string; apiKey: string; model: string; schemaVals: ReturnType<typeof getSchemaValues> },
-    generationStartedAt: number): Promise<CompletionResult & { estimatedOutputTokens?: number }> {
+    generationStartedAt: number): Promise<StoryStreamResult> {
     const { apiSource, baseUrl, apiKey, model, schemaVals } = connection;
     let previewSummary = new StorySummaryChannel(summaryChannel.tag);
-    let checkpointCount=0;
-    let midCheckpointFired=false;
+    const checkpoints = [{ nsfwMode: false, count: 0, midFired: false }];
+    if (hasNsfwCheckpointListener()) checkpoints.push({ nsfwMode: true, count: 0, midFired: false });
     let streamedOutputTokens = 0;
     let lastBucket = -1;
     let lastMetricsAt = 0;
@@ -779,6 +819,20 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         : undefined;
     let lastLiveText = '';
 
+    let inline: AttachmentSession | undefined;
+    const providers=attachmentProviders(activePlugins());
+    if (providers.length) {
+        try {
+            const { negotiateAttachment } = await import('../../plugins/native/reply-attachment');
+            const extensions = (raw: unknown) => (raw as { extensions?: unknown } | undefined)?.extensions;
+            inline = await negotiateAttachment(providers,readNativeStory(), assembled.tokenUsage.budgetRemaining - (assemblyInput.maxResponseTokens ?? DEFAULT_RESPONSE_TOKENS),
+                [getActiveCharacter(state).extensions,extensions(activePreset.rawData),...assembled.activatedLorebookEntries.map(entry=>extensions(entry.rawData))],
+                !!spresetProcessor || !!finalParameters.tools || !!finalParameters.response_format || activePlugins().some(plugin=>plugin.grants.includes('generation.tools') && plugin.manifest.tools?.length),controller.signal);
+            if (inline) finalMessages = [{role:'system',content:inline.prefix}, ...finalMessages, {role:'user',content:inline.dynamic}];
+        } catch (error) { setStatusBanner(`本轮不自动显影：${error instanceof Error ? error.message : '协商失败'}`, {kind:'warning'}); }
+        controller.signal.throwIfAborted();
+    }
+
     const emitStreamingProgress = (nextContent: string | null, deltaContent: string, deltaReasoning: string, addedTokens = 0) => {
         streamedOutputTokens += addedTokens || (estimateTokenDelta(deltaContent) + estimateTokenDelta(deltaReasoning));
         const nextBucket = tokenDisplayBucket(streamedOutputTokens);
@@ -806,21 +860,26 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         });
         if (deltaContent) void tavernEventBus.emit('generation_stream_token', deltaContent);
         const current = workspaceStore.getState();
-        if (checkpointCount < 4 && /\n/.test(deltaContent)) {
-            const node = current.messages.find(message => message.id === placeholderId), parts = node && closedParagraphs(node.content);
-            if (node && parts && parts.length > checkpointCount) { checkpointCount = parts.length; const view = readNativeStory(), routeId = node.nativeRouteAnchors?.[swipeId(node)], route = routeId ? { chatId: current.activeChatId, routeId } : view.route; if (route) notifyCheckpoint({ ...view, route }, { id: `${placeholderId}:${parts.length}`, generationId: placeholderId, route, draft: { messageId: placeholderId, swipeId: swipeId(node), floor }, settledText: parts.join('\n\n').slice(0, 12000), paragraphCount: parts.length, kind: assemblyInput.generationType === 'regenerate' ? 'regenerate' : 'normal' }, controller.signal); }
-        } else if (!midCheckpointFired && /\n/.test(deltaContent)) {
-            const node = current.messages.find(message => message.id === placeholderId);
-            if (node && node.content.length >= 2200) {
-                const parts = closedParagraphs(node.content, 24);
-                if (parts.length >= 8 && parts.join('\n\n').length >= 1850) {
-                    midCheckpointFired = true;
-                    const view = readNativeStory(), routeId = node.nativeRouteAnchors?.[swipeId(node)], route = routeId ? { chatId: current.activeChatId, routeId } : view.route;
-                    if (route) notifyCheckpoint({ ...view, route }, { id: `${placeholderId}:mid:${parts.length}`, generationId: placeholderId, route, draft: { messageId: placeholderId, swipeId: swipeId(node), floor }, settledText: parts.join('\n\n').slice(0, 12000), paragraphCount: parts.length, kind: assemblyInput.generationType === 'regenerate' ? 'regenerate' : 'normal' }, controller.signal);
-                }
-            }
+        const node = current.messages.find(message => message.id === placeholderId);
+        if (node && /\n/.test(deltaContent)) for (const checkpoint of checkpoints) {
+            const mid = checkpoint.count >= 4;
+            if (mid && (checkpoint.midFired || node.content.length < 2200)) continue;
+            const parts = closedParagraphs(node.content, mid ? 24 : 4, checkpoint.nsfwMode);
+            const settledText = parts.join('\n\n');
+            if (mid ? parts.length < 8 || settledText.length < 1850 : parts.length <= checkpoint.count) continue;
+            if (mid) checkpoint.midFired = true;
+            else checkpoint.count = parts.length;
+            const view = readNativeStory();
+            const candidateId = swipeId(node);
+            const routeId = node.nativeRouteAnchors?.[candidateId];
+            const route = routeId ? { chatId: current.activeChatId, routeId } : view.route;
+            if (route) notifyCheckpoint({ ...view, route }, {
+                id: `${placeholderId}:${mid ? 'mid:' : ''}${parts.length}`, generationId: placeholderId, route,
+                draft: { messageId: placeholderId, swipeId: candidateId, floor }, settledText: settledText.slice(0, 12000), paragraphCount: parts.length,
+                kind: assemblyInput.generationType === 'regenerate' ? 'regenerate' : 'normal',
+            }, controller.signal, checkpoint.nsfwMode);
         }
-        publishNativeGenerationProgress(placeholderId, floor, current.messages.find(message => message.id === placeholderId)?.content ?? '', current.streamingReasoning);
+        publishNativeGenerationProgress(placeholderId, floor, node?.content ?? '', current.streamingReasoning);
     };
 
     const result = await streamStoryWithNativeTools({
@@ -856,7 +915,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
                 emitStreamingProgress(nextText, deltaText, deltaReasoning, estimateTokenDelta(rawDeltaContent) + estimateTokenDelta(deltaReasoning));
                 return;
             }
-            const deltaContent = summaryChannel.push(rawDeltaContent);
+            const deltaContent = summaryChannel.push(inline ? inline.delta(rawDeltaContent) : rawDeltaContent);
             emitStreamingProgress(null, deltaContent, deltaReasoning, estimateTokenDelta(rawDeltaContent) + estimateTokenDelta(deltaReasoning));
         },
     }, delta => {
@@ -908,10 +967,14 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         };
     }
 
+    if (inline) {
+        const raw = result.candidates ?? [result], candidates = raw.map(candidate=>inline!.split(candidate.content,candidate.finishReason));
+        return { ...result, content:candidates[0].prose, candidates:raw.map((candidate,index)=>({...candidate,content:candidates[index].prose})), inline:{candidates}, estimatedOutputTokens:Math.ceil(streamedOutputTokens) };
+    }
     return { ...result, estimatedOutputTokens: Math.ceil(streamedOutputTokens) };
 }
 
-async function settleStoryCandidates(result: CompletionResult & { estimatedOutputTokens?: number }, summaryChannel: StorySummaryChannel, controller: AbortController,
+async function settleStoryCandidates(result: StoryStreamResult, summaryChannel: StorySummaryChannel, controller: AbortController,
     state: ReturnType<typeof workspaceStore.getState>, card: ReturnType<typeof getActiveCharacter>, assembled: AssembledPromptResult,
     placeholderId: string, floor: number, firstSettled: () => void,
     generationStartedAt = Date.now(), promptTarget?: { id: string; swipe: number }): Promise<string> {
@@ -931,6 +994,7 @@ async function settleStoryCandidates(result: CompletionResult & { estimatedOutpu
             extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } }));
     });
     let firstContent = streamed.content;
+    let skippedMvu = false;
     try {
         for (const [index, candidate] of candidates.entries()) {
             controller.signal.throwIfAborted();
@@ -945,25 +1009,36 @@ async function settleStoryCandidates(result: CompletionResult & { estimatedOutpu
             if (index > 0) saveHelperVariables(structuredClone(candidateVariables), { type: 'message', message_id: floor });
             // Each candidate starts at the same pre-reply state; additive MVU commands cannot leak between swipes.
             let before = getScopedVariables('message', { messageId: placeholderId });
-            const analyzed = await analyzeMvuReply(candidate.content, before, controller.signal, false, undefined, placeholderId);
-            before = getScopedVariables('message', { messageId: placeholderId });
-            const settled = await commandCompatibilityRuntime('settle', [analyzed, before], getWorkspaceScripts().some(script => script.enabled));
-            if (!settled.variables) settled.variables = await settleMvuWithoutScripts(before,
-                evaluateMacros(analyzed, { userName: state.userName, charName: card.name, variables: structuredClone(before) }),
-                (command, error) => setStatusBanner(`MVU 命令 ${command.full_match}：${error instanceof Error ? error.message : String(error)}`));
+            let analyzed = candidate.content;
+            let settled: RuntimeResult;
+            let skippedCandidateMvu = false;
+            try {
+                analyzed = await analyzeMvuReply(candidate.content, before, controller.signal, false, undefined, placeholderId);
+                before = getScopedVariables('message', { messageId: placeholderId });
+                settled = await commandCompatibilityRuntime('settle', [analyzed, before, { reportFormatError: true }], getWorkspaceScripts().some(script => script.enabled), false, controller.signal);
+                if (!settled.variables) settled.variables = await settleMvuWithoutScripts(before,
+                    evaluateMacros(analyzed, { userName: state.userName, charName: card.name, variables: structuredClone(before) }),
+                    (command, error) => setStatusBanner(`MVU 命令 ${command.full_match}：${error instanceof Error ? error.message : String(error)}`), true);
+            } catch (error) {
+                controller.signal.throwIfAborted();
+                if (!isMvuPatchFormatError(error)) throw error;
+                settled = { variables: before };
+                skippedCandidateMvu = skippedMvu = true;
+            }
             controller.signal.throwIfAborted();
-            const hasMvuData = Object.hasOwn(before, 'stat_data') || Object.hasOwn(settled.variables, 'stat_data');
+            const variables = settled.variables!;
+            const hasMvuData = Object.hasOwn(before, 'stat_data') || Object.hasOwn(variables, 'stat_data');
             const settledText = settled.messageContent ?? formatMvuMessageContent(analyzed, hasMvuData);
             const activePreset = getActivePreset(state);
             const regexMacroContext = {
                 userName: state.userName,
                 charName: card.name,
-                variables: settled.variables,
+                variables,
                 globalVariables: getScopedVariables('global'),
                 variableScopes: {
                     global: getScopedVariables('global'),
                     chat: getScopedVariables('chat', { chatId: state.activeChatId }),
-                    message: settled.variables,
+                    message: variables,
                     character: getScopedVariables('character', { characterId: card.id }),
                     preset: getScopedVariables('preset', { presetId: activePreset.id }),
                 },
@@ -973,9 +1048,12 @@ async function settleStoryCandidates(result: CompletionResult & { estimatedOutpu
                 stage: 'ai_output', role: 'assistant', macroContext: regexMacroContext });
             const reasoning = applyRegexScripts(candidate.reasoning, regexes, {
                 stage: 'reasoning', role: 'assistant', macroContext: regexMacroContext });
-            const content = output;
+            const content = skippedCandidateMvu ? markMvuUpdateUnapplied(output) : output;
+            let savedDirection;
+            try { if (result.inline) savedDirection = await result.inline.candidates[index].save(content,floor); }
+            catch { setStatusBanner('分镜无法保存，本楼正文不受影响', {kind:'warning'}); }
             controller.signal.throwIfAborted();
-            const writes = [...(settled.writes ?? []), { variables: settled.variables, option: { type: 'message', message_id: floor } }];
+            const writes = skippedCandidateMvu ? [] : [...(settled.writes ?? []), { variables, option: { type: 'message', message_id: floor } }];
             for (const write of writes) validateHelperVariableWrite(write.variables, write.option);
             for (const write of writes) saveHelperVariables(write.variables, write.option);
             workspaceStore.setState(draft => {
@@ -986,6 +1064,7 @@ async function settleStoryCandidates(result: CompletionResult & { estimatedOutpu
                 const target = draft.messages.find(message => message.id === placeholderId)!;
                 target.content = content; target.reasoning = reasoning;
                 target.swipes[index] = { content, reasoning, extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } };
+                if(savedDirection) ((target.nativeAttachments ??= {})[swipeId(target,index)] ??= {})[savedDirection.id]=savedDirection.record;
                 const fallbackTokens = estimateTokenCount(candidate.content) + (candidate.reasoning ? estimateTokenCount(candidate.reasoning) : 0);
                 const outputTokens = index === 0 ? (result.usage?.outputTokens ?? Math.max(estimatedFromStream, fallbackTokens)) : fallbackTokens;
                 target.extra = setSwipeMetrics(target, index, { durationMs, outputTokens, startedAt: undefined });
@@ -1009,5 +1088,6 @@ async function settleStoryCandidates(result: CompletionResult & { estimatedOutpu
         });
         restoreMessageSnapshot(placeholderId);
     }
+    if (skippedMvu) setStatusBanner('回复已保留，但有回复版本的变量更新无法应用，已保留原变量。可在输入框附近使用「增量校正变量」。', { kind: 'warning' });
     return firstContent;
 }

@@ -163,8 +163,8 @@ export async function startModel(owner: string, args: unknown, grants: string[],
             return { kind: 'chat', text: response.content, reasoning: response.reasoning };
         }
         if (data.kind === 'image') {
-            const {blob,seed}=await generateImage(connection,data,owner,permissions,task.signal);
-            return {kind:'image',seed,media:await saveMedia(owner,'生成图像',connection.preservePng?blob:await transcodeToWebP(blob),task.signal)};
+            const {blob,seed,promptReceipt}=await generateImage(connection,data,owner,permissions,task.signal);
+            return {kind:'image',seed,media:await saveMedia(owner,'生成图像',connection.preservePng?blob:await transcodeToWebP(blob),task.signal,promptReceipt)};
         }
         const path = data.kind === 'speech' ? 'audio/speech' : 'embeddings';
         const endpoint = new URL(httpEndpoint(connection.baseUrl));

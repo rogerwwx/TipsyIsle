@@ -1,6 +1,8 @@
 import type { ProseAnchorSpec } from '../../packages/plugin-sdk/index.js';
 import { hasSubstantialOuterProse, mountMediaSlot } from '../plugins/native/prose-anchor';
 import { findSandboxParagraphAnchor, isInteractiveWidgetDocument } from '../sandbox/sandbox-media-shim';
+import { matchReaderFilm } from './reader-film-anchor';
+import { createPhotoStack, photoGroups } from '../plugins/native/photo-stack';
 
 export interface CompatFilmSurfaceAction {
     id: string;
@@ -11,6 +13,9 @@ export interface CompatFilmSurfaceAction {
 }
 
 export interface CompatFilmSlot {
+    sceneGroup?:string;
+    list?:boolean;
+    waiting?:boolean;
     key: string;
     message: string;
     swipe: string;
@@ -24,6 +29,7 @@ export interface CompatFilmSlot {
     takeIndex: number;
     takeCount: number;
     canStage: boolean;
+    canDelete?: boolean;
     mediaId?: string;
     commandId?: string;
     actions?: CompatFilmSurfaceAction[];
@@ -33,7 +39,7 @@ export interface CompatFilmSlot {
 
 export interface CompatFilmActionRequest {
     key: string;
-    action: 'previous' | 'next' | 'reroll' | 'bookmark' | 'stage' | 'save' | 'lightbox' | 'command' | 'custom';
+    action: 'previous' | 'next' | 'reroll' | 'bookmark' | 'stage' | 'save' | 'lightbox' | 'command' | 'custom' | 'delete';
     commandId?: string;
     customId?: string;
     mediaId?: string;
@@ -63,6 +69,8 @@ const FILM_SHADOW_CSS = `
     overflow: visible !important;
     contain: none !important;
 }
+:host([slot]) { margin:0 !important; }
+:host([slot]) .ti-darkroom { aspect-ratio:3/2 !important; }
 *, *::before, *::after {
     box-sizing: border-box;
 }
@@ -351,6 +359,7 @@ interface MediaEntry {
 
 interface MountedSurface {
     slot: CompatFilmSlot;
+    rendered?: CompatFilmSlot;
     token: string;
     host: HTMLElement;
     container: ParentNode;
@@ -443,6 +452,7 @@ export function createFilmSurface({
     const nativeCreateObjectURL = typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' ? URL.createObjectURL.bind(URL) : undefined;
     const nativeRevokeObjectURL = typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function' ? URL.revokeObjectURL.bind(URL) : undefined;
     const surfaces = new Map<string, MountedSurface>();
+    const stacks=new Map<string,ReturnType<typeof createPhotoStack>>();
     const mediaCache = new Map<string, MediaEntry>();
     const observedDocs = new WeakMap<Document, MutationObserver>();
     let slots: CompatFilmSlot[] = [];
@@ -451,6 +461,26 @@ export function createFilmSurface({
     let syncRaf = 0;
     let lastVisible: string | undefined = '__init__';
     let disposed = false;
+    const observedRows = new Set<Element>();
+    const nearbyRows = new Set<Element>();
+    const requestedAt = new Map<string, number>();
+    let rowImages = new Map<Element, Set<string>>();
+    function requestNearbyImages() {
+        if (!onMediaNeed || disposed) return;
+        const now = performance.now(), missing: string[] = [];
+        for (const article of nearbyRows) for (const id of rowImages.get(article) ?? []) {
+            if (mediaCache.has(id) || now - (requestedAt.get(id) ?? -Infinity) < 10000) continue;
+            requestedAt.set(id, now); missing.push(id);
+        }
+        if (missing.length) onMediaNeed(missing);
+    }
+    const visibility = onMediaNeed && typeof IntersectionObserver !== 'undefined' ? new IntersectionObserver(entries => {
+        for (const entry of entries) {
+            if (entry.isIntersecting && observedRows.has(entry.target)) nearbyRows.add(entry.target);
+            else nearbyRows.delete(entry.target);
+        }
+        requestNearbyImages();
+    }, {rootMargin:'800px 0px'}) : undefined;
 
     const reportVisible = () => {
         visibleRaf = 0;
@@ -491,7 +521,8 @@ export function createFilmSurface({
             if (disposed || !slots.length) return;
             const relevant = records.some((record) => {
                 const target = record.target as HTMLElement | null;
-                return target && !target.closest?.('.compat-native-media-slot') && !target.hasAttribute?.('data-tipsy-film');
+                if (!target || target.closest?.('.compat-native-media-slot')) return false;
+                return [...record.addedNodes, ...record.removedNodes].some(node => !(node as Element).classList?.contains('compat-native-media-slot'));
             });
             if (relevant) scheduleSync();
         });
@@ -503,9 +534,12 @@ export function createFilmSurface({
         body: HTMLElement,
         spec: CompatFilmSlot,
     ): { frame: HTMLIFrameElement; doc: Document; after: Element } | null => {
-        if (hasSubstantialOuterProse(body, spec.anchor)) return null;
         const allFrames = Array.from(body.querySelectorAll<HTMLIFrameElement>('iframe.compat-message-frame'));
         if (!allFrames.length) return null;
+        if (hasSubstantialOuterProse(body, spec.anchor, true)) return null;
+        const reader = matchReaderFilm(allFrames, spec.anchor, watchChildDoc);
+        if (reader) return reader;
+        if (hasSubstantialOuterProse(body, spec.anchor)) return null;
         let allLoaded = true;
         const hasAnyMixedFrame = allFrames.some((f) => f.dataset?.blockType === 'mixed');
         const mixedFrames: { frame: HTMLIFrameElement; doc: Document }[] = [];
@@ -662,7 +696,7 @@ export function createFilmSurface({
                 }
                 if (surface.slot.takeCount > 1) {
                     const badge = doc.createElement('span');
-                    badge.textContent = `${surface.slot.takeIndex + 1}/${surface.slot.takeCount}`;
+                    badge.textContent = `Take ${surface.slot.takeIndex + 1}/${surface.slot.takeCount}`;
                     surface.dockToggle.appendChild(badge);
                 }
             }
@@ -703,6 +737,7 @@ export function createFilmSurface({
             surface.imgUrl = undefined;
         }
         setToolsOpenState(!!surface.toolsOpen);
+        if(surface.dockToggle) surface.dockToggle.hidden=!!slot.waiting;
 
         const figure = surface.figure!;
         const developing = slot.status === 'developing';
@@ -797,7 +832,7 @@ export function createFilmSurface({
         if (slot.takeCount > 1) {
             tools.appendChild(makeButton(doc, '‹', '上一帧', busy, () => triggerTool({ action: 'previous' })));
             const counter = doc.createElement('span');
-            counter.textContent = `${slot.takeIndex + 1}/${slot.takeCount}`;
+            counter.textContent = `Take ${slot.takeIndex + 1}/${slot.takeCount}`;
             tools.appendChild(counter);
             tools.appendChild(makeButton(doc, '›', '下一帧', busy, () => triggerTool({ action: 'next' })));
         }
@@ -810,7 +845,7 @@ export function createFilmSurface({
             tools.appendChild(
                 makeButton(doc, act.label, act.title || act.label, busy, () => {
                     if (act.kind === 'command' && act.commandId) {
-                        triggerTool({ action: 'command', commandId: act.commandId });
+                        triggerTool({ action: 'command', commandId: act.commandId, mediaId: slot.mediaId });
                     } else {
                         triggerTool({ action: 'custom', customId: act.id });
                     }
@@ -825,6 +860,7 @@ export function createFilmSurface({
             tools.appendChild(makeButton(doc, '放大', '查看大图', busy, () => triggerTool({ action: 'lightbox', mediaId: slot.mediaId })));
             tools.appendChild(makeButton(doc, '保存', '保存原图', busy, () => triggerTool({ action: 'save', mediaId: slot.mediaId })));
         }
+        if (slot.canDelete) tools.appendChild(makeButton(doc, '删除', '删除插图', busy, () => triggerTool({ action: 'delete' })));
     };
 
     const gcMedia = () => {
@@ -842,17 +878,24 @@ export function createFilmSurface({
         slots = next;
         if (token) currentToken = token;
         const keep = new Set<string>();
+        rowImages = new Map();
 
-        for (const spec of next) {
-            const article = row(spec.message);
-            if (!article || article.dataset.readingSwipe !== spec.swipe) continue;
+        const activeStacks=new Set<string>();
+        for (const group of photoGroups(next)) {
+            const first=group[0];
+            const article = row(first.message);
+            if (!article || article.dataset.readingSwipe !== first.swipe) continue;
             const body = article.querySelector<HTMLElement>(':scope > .mes_text,:scope > .compat-stream-body');
             if (!body) continue;
+            const images = rowImages.get(article) ?? new Set<string>();
+            for (const spec of group) if (spec.mediaId) images.add(spec.mediaId);
+            if (images.size) rowImages.set(article, images);
 
+            const bestMatch = findBestChildFrameMatch(body, first);
+            const targetDoc = bestMatch ? bestMatch.doc : document;
+            for(const spec of group){
             keep.add(spec.key);
             const old = surfaces.get(spec.key);
-            const bestMatch = findBestChildFrameMatch(body, spec);
-            const targetDoc = bestMatch ? bestMatch.doc : document;
 
             if (bestMatch) {
                 let surfaceHidden = false;
@@ -873,10 +916,11 @@ export function createFilmSurface({
                 surface.slot = spec;
                 surface.token = currentToken;
                 surface.hostFrame = bestMatch.frame;
-                if (!surface.host.isConnected || bestMatch.after.nextElementSibling !== surface.host) {
+                if (group.length===1 && (!surface.host.isConnected || bestMatch.after.nextElementSibling !== surface.host)) {
                     bestMatch.after.after(surface.host);
                 }
-                renderSurface(surface);
+                if (!canReuse || old?.rendered !== spec) renderSurface(surface);
+                surface.rendered = spec;
                 surfaces.set(spec.key, surface);
             } else {
                 const canReuse = old && !old.hostFrame && old.doc === document;
@@ -892,11 +936,20 @@ export function createFilmSurface({
                     })();
                 surface.slot = spec;
                 surface.token = currentToken;
-                mountMediaSlot(body, surface.host, spec.anchor);
-                renderSurface(surface);
+                if(group.length===1)mountMediaSlot(body, surface.host, spec.anchor);
+                if (!canReuse || old?.rendered !== spec) renderSurface(surface);
+                surface.rendered = spec;
                 surfaces.set(spec.key, surface);
             }
+            if(group.length===1){const host=surfaces.get(spec.key)!.host;host.inert=false;host.removeAttribute?.('slot');}
+            }
+            if(group.length>1){const id=first.sceneGroup!;let stack=stacks.get(id);
+                if(!stack || stack.host.ownerDocument!==targetDoc){stack?.host.remove();stack=createPhotoStack(targetDoc,!!first.list);stack.host.className='compat-native-media-slot';stack.host.setAttribute('data-tipsy-film','1');stacks.set(id,stack);}
+                activeStacks.add(id);stack.update(group.map(spec=>({key:spec.key,node:surfaces.get(spec.key)!.host,ready:spec.status==='ready'})),!!first.list);
+                if(bestMatch){if(bestMatch.after.nextElementSibling!==stack.host)bestMatch.after.after(stack.host);}else mountMediaSlot(body,stack.host,first.anchor);
+            }
         }
+        for(const [id,stack] of stacks)if(!activeStacks.has(id)){stack.host.remove();stacks.delete(id);}
 
         for (const [key, entry] of surfaces) {
             if (!keep.has(key)) {
@@ -905,22 +958,22 @@ export function createFilmSurface({
             }
         }
         gcMedia();
-        const missingMediaIds = [
-            ...new Set(
-                next
-                    .map((s) => s.mediaId)
-                    .filter((id): id is string => !!id && !mediaCache.has(id)),
-            ),
-        ];
-        if (missingMediaIds.length && onMediaNeed) {
-            onMediaNeed(missingMediaIds);
+        for (const article of observedRows) if (!rowImages.has(article)) {
+            visibility?.unobserve(article); observedRows.delete(article); nearbyRows.delete(article);
         }
+        for (const article of rowImages.keys()) if (!observedRows.has(article)) {
+            observedRows.add(article);
+            if (visibility) visibility.observe(article); else nearbyRows.add(article);
+        }
+        if (!next.length) requestedAt.clear();
+        requestNearbyImages();
         scheduleVisible();
     }
 
     function receiveMedia(mediaId: string, blob: Blob, name = '') {
         if (disposed || !mediaId || !blob || !/^image\/(?:png|jpeg|webp)$/.test(blob.type) || !nativeCreateObjectURL) return;
         const existing = mediaCache.get(mediaId);
+        requestedAt.delete(mediaId);
         if (!existing || existing.blob !== blob) {
             if (existing) nativeRevokeObjectURL?.(existing.url);
             const url = nativeCreateObjectURL(blob);
@@ -943,15 +996,17 @@ export function createFilmSurface({
         disposed = true;
         if (visibleRaf) cancelAnimationFrame(visibleRaf);
         if (syncRaf) cancelAnimationFrame(syncRaf);
+        visibility?.disconnect();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
             window.removeEventListener('scroll', onScroll);
             window.removeEventListener('resize', onResize);
         }
         for (const entry of surfaces.values()) entry.host.remove();
         surfaces.clear();
+        for(const stack of stacks.values())stack.host.remove();stacks.clear();
         for (const entry of mediaCache.values()) nativeRevokeObjectURL?.(entry.url);
         mediaCache.clear();
     }
 
-    return { sync, receiveMedia, schedule: scheduleVisible, dispose };
+    return { sync, receiveMedia, schedule: scheduleVisible, scheduleSync, dispose };
 }

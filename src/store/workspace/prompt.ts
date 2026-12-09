@@ -14,7 +14,7 @@ import type { AssembledPromptResult, NormalizedCharacterCard } from '../../types
 import type { AssemblePromptInput } from '../../pipeline/prompt-assembler';
 import { hostHiddenKey } from '../../compatibility/chat-message-codec';
 import { routeContent } from '../route-message-data';
-import { normalizeTemplateFeatures, templateEntryEnabled } from '../../pipeline/template-features';
+import { renderFeatures, requiresMessageTemplates } from './render-requirements';
 import { globalRegexes } from '../global-regex-store';
 import { defaultWorldinfoSettings } from '../../pipeline/worldinfo-settings';
 import { resolvedQuickReplyConfig } from '../../sandbox/quick-reply';
@@ -90,6 +90,20 @@ let preparationSources: unknown[] = [];
 
 let cachedPreparationKey = '';
 
+function preparationDependencies(state = workspaceStore.getState()) {
+    return [state.storyWorldbooks, state.storyCharacter, state.storyPersona, state.storyCharacterBinding, state.characters, state.lorebooks, getActivePreset(state), state.activeChatId, state.activeLorebookIds,
+        state.characterWorldbookBindings, state.chatWorldbookBindings, state.userName, state.personas, state.activePersonaId, state.activeCharacterId, state.sessionKind,
+        schemaRegistryStore.getState().values, scopedVariableStore.getState().extension];
+}
+
+export function currentPreparationKey(): string {
+    return knownPreparationKey() || createPromptAssemblyInput([], false).templatePreparationKey!;
+}
+
+function knownPreparationKey() {
+    return cachedPreparationKey && preparationDependencies().every((value, index) => value === preparationSources[index]) ? cachedPreparationKey : '';
+}
+
 export function createPromptAssemblyInput(injections: PromptInjection[] = [], clone = true): AssemblePromptInput {
     const state = workspaceStore.getState();
     const character = getActiveCharacter(state);
@@ -124,7 +138,7 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         primaryWorldbookName: binding.primary,
         characterWorldbooks: binding,
         worldbookGroups: getWorldbookGroups(state),
-        messages: getActiveChatMessages(state).map(({ branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, ...node }) => ({ ...node, content: routeContent(node, state.chatMetadata) })),
+        messages: getActiveChatMessages(state).map(({ branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node }) => ({ ...node, content: routeContent(node, state.chatMetadata) })),
         chatMetadata: state.chatMetadata?.[hostHiddenKey] ? { [hostHiddenKey]: state.chatMetadata[hostHiddenKey] } : undefined,
         userName: state.userName,
         persona: getActivePersona(state),
@@ -134,7 +148,7 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         timedStates: state.timedStates,
         templateInjections: state.templateInjections,
         templateActivations: state.templateActivations,
-        templateFeatures: normalizeTemplateFeatures(readExtensionVariables(scopedVariableStore.getState().extension, 'EjsTemplate')),
+        templateFeatures: { ...renderFeatures() },
         quickReplyConfig: resolvedQuickReplyConfig(readExtensionVariables(scopedVariableStore.getState().extension, 'quickReplyV2'), state.activeChatId, state.activeCharacterId),
         globalRegexScripts: globalRegexes(),
         worldinfoSettings,
@@ -155,16 +169,16 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
             characterWhitelist: String(mvu.settings['mvu.character_whitelist'] ?? ''), characterBlacklist: String(mvu.settings['mvu.character_blacklist'] ?? ''),
             inlineMode: mvu.settings['mvu.mode'] !== '额外模型解析' },
     };
-    const sources = [state.storyWorldbooks, state.storyCharacter, state.storyPersona, state.storyCharacterBinding, state.characters, state.lorebooks, preset, state.activeChatId, state.activeLorebookIds,
-        state.characterWorldbookBindings, state.chatWorldbookBindings, state.userName, state.personas, state.activePersonaId,
-        schemaRegistryStore.getState().values, scopedVariableStore.getState().extension];
+    const sources = preparationDependencies(state);
     if (!cachedPreparationKey || sources.some((value, index) => value !== preparationSources[index])) {
         cachedPreparationKey = contentFingerprint(templatePreparationKey(input));
         preparationSources = sources;
     }
     // Keep the structural key on the host: only its compact signature crosses the message boundary.
     input.templatePreparationKey = cachedPreparationKey;
-    return clone ? structuredClone(input) : input;
+    if (!clone) return input;
+    const { initialMessageVariables, ...rest } = input;
+    return { ...structuredClone(rest), initialMessageVariables };
 }
 
 const messageTemplateCache = new Map<string, { content: string; swipe: number; signature: string; formatted: string }>();
@@ -218,15 +232,9 @@ function contentFingerprint(content: string) {
     return `${content.length}:${left >>> 0}:${right >>> 0}`;
 }
 
-function hasRenderingTemplates(input: AssemblePromptInput) {
-    const features = normalizeTemplateFeatures(input.templateFeatures);
-    if (!features.enabled || !features.render_enabled) return false;
-    return input.messages.some(node => node.content.includes('<%') || node.extra?.tipsy_template_source) || input.lorebooks.some(book => book.entries.some(entry =>
-        templateEntryEnabled(entry, features) && (/\[RENDER:|@@render_(?:before|after)/.test(entry.comment + '\n' + entry.content))));
-}
-
 export async function ensureTemplatePreload(force = false): Promise<void> {
     if (workspaceStore.getState().sessionKind === 'free') return;
+    if (!force && preloadSignature && knownPreparationKey() === preloadSignature) return;
     let input = createPromptAssemblyInput([], false);
     let signature = templateSignature(input);
     if (!force && preloadSignature === signature) return;
@@ -269,25 +277,36 @@ async function renderMessageTemplateBatch(): Promise<void> {
     let processed = false;
     const session = workspaceStore.getState().activeChatId;
     try {
-        let input = createPromptAssemblyInput([], false);
-        if (!hasRenderingTemplates(input)) { changed = messageTemplateCache.size > 0; messageTemplateCache.clear(); return; }
+        if (!requiresMessageTemplates(true)) { changed = messageTemplateCache.size > 0; messageTemplateCache.clear(); return; }
         await ensureTemplatePreload();
+        let input: AssemblePromptInput | undefined;
         let inputKey = '';
         let signature = '';
         const refreshInput = () => {
             const key = templateLifecycleKey();
-            if (key !== inputKey) {
+            if (!input || key !== inputKey) {
                 input = createPromptAssemblyInput([], false);
                 signature = renderSignature(input);
                 inputKey = key;
             }
+            return input;
+        };
+        let indexedPath: ReturnType<typeof getActiveChatMessages> | undefined;
+        let byId = new Map<string, ReturnType<typeof getActiveChatMessages>[number]>();
+        const currentPath = () => {
+            const activeMessages = getActiveChatMessages();
+            if (activeMessages !== indexedPath) {
+                indexedPath = activeMessages;
+                byId = new Map(activeMessages.map(message => [message.id, message]));
+            }
+            return activeMessages;
         };
         const renderDepth = helperRenderDepth(schemaRegistryStore.getState().values['helper.render_depth']);
         for (const node of getActiveChatMessages()) {
             if (workspaceStore.getState().activeChatId !== session) break;
-            const activeMessages = getActiveChatMessages();
-            if (!activeMessages.some(item => item.id === node.id)) continue;
-            const features = normalizeTemplateFeatures(readExtensionVariables(scopedVariableStore.getState().extension, 'EjsTemplate'));
+            const activeMessages = currentPath();
+            if (!byId.has(node.id)) continue;
+            const features = renderFeatures();
             const outsideDepth = features.depth_limit >= 0
                 ? activeMessages.length - 1 - node.floor > features.depth_limit
                 : !preloadsMessageHtml(node.floor, activeMessages.length, renderDepth);
@@ -295,16 +314,17 @@ async function renderMessageTemplateBatch(): Promise<void> {
                 if (messageTemplateCache.delete(node.id)) changed = true;
                 continue;
             }
-            refreshInput();
+            const currentInput = refreshInput();
             const cached = messageTemplateCache.get(node.id);
             if (cached?.content === node.content && cached.swipe === node.activeSwipeIndex && cached.signature === signature) continue;
             let fingerprint = contentFingerprint(node.content);
             const previous = node.extra?.tipsy_template_render as Record<string, string> | undefined;
-            const taskInput: AssemblePromptInput = { ...input, templateTask: { type: 'render', messageId: node.id, source: formatMessageWithoutTemplate(node),
+            const taskInput: AssemblePromptInput = { ...currentInput, templateTask: { type: 'render', messageId: node.id, source: formatMessageWithoutTemplate(node),
                 dryRun: !!node.extra?.tipsy_generation_incomplete || previous?.[node.activeSwipeIndex] === fingerprint } };
             const result = await runPromptPipelineAsync(taskInput, undefined, true);
             await templateCommit(result, taskInput);
-            const current = getActiveChatMessages().find(message => message.id === node.id)!;
+            currentPath();
+            const current = byId.get(node.id)!;
             fingerprint = contentFingerprint(current.content);
             if (previous?.[node.activeSwipeIndex] !== fingerprint) {
                 workspaceStore.setState(draft => {

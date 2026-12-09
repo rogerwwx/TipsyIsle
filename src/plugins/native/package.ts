@@ -11,6 +11,7 @@ export interface PluginPackage {
     digest: string;
     code: string;
     migration?: string;
+    attachment?: string;
     texts: Record<string, string>;
 }
 
@@ -60,6 +61,6 @@ export async function inspectPluginPackage(file: File): Promise<PluginPackage> {
         for (const tool of manifest.tools) await checkToolSchema(tool.parameters);
     }
     return { manifest, fingerprint: await digest(publicKey, subtle), digest: await digest(payload, subtle),
-        code: read(manifest.entrypoints.main), migration: manifest.entrypoints.migrate ? read(manifest.entrypoints.migrate) : undefined,
+        code: read(manifest.entrypoints.main), migration: manifest.entrypoints.migrate ? read(manifest.entrypoints.migrate) : undefined, attachment:manifest.entrypoints.attachment ? read(manifest.entrypoints.attachment) : undefined,
         texts: Object.fromEntries(resources.map(path => [path, read(path)])) };
 }
