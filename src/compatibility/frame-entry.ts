@@ -2835,12 +2835,12 @@ function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][numbe
     films.sync();
     scheduleReadingPosition();
 }
-function mountAuthorBlock(block: { type: 'html' | 'mixed'; content: string }, node: CompatSnapshot['messages'][number]): HTMLElement {
-    const frame = createChild(block.type === 'mixed' ? renderMixedMessage(block.content) : block.content, node.floor, undefined, node.componentTargets);
-    frame.dataset.blockType = block.type;
+function mountAuthorBlock(type: 'html' | 'mixed', content: string, node: CompatSnapshot['messages'][number]): HTMLElement {
+    const frame = createChild(type === 'mixed' ? renderMixedMessage(content) : content, node.floor, undefined, node.componentTargets);
+    frame.dataset.blockType = type;
     const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => films.schedule());
     authorLoaders.set(frame, loader.dispose);
-    loader.wrapper.dataset.blockType = block.type;
+    loader.wrapper.dataset.blockType = type;
     return loader.wrapper;
 }
 const MAX_EXPANDED_HISTORY_BLOCKS = 6;
@@ -2890,7 +2890,7 @@ function expandCollapsedAuthorBlock(slot: HTMLElement, messageId: string, blockI
     const extracted = extractHtmlSandboxBlocks(content);
     const block = extracted[blockIndex];
     if (!block || block.type === 'markdown') return;
-    const mounted = mountAuthorBlock(block, node);
+    const mounted = mountAuthorBlock(block.type, block.content, node);
     const entries = bodyBlockEntries.get(row.body);
     if (entries?.[blockIndex]?.element === slot) {
         entries[blockIndex].element = mounted;
@@ -3244,7 +3244,7 @@ function reconcileMessageBody(
             const html = renderMessageMarkdown(block.content);
             prose.innerHTML = hasAfterMarkdown ? runFormatterStage('afterMarkdown', html, hookContext) : html;
         } else if (inRenderWindow) {
-            entry.element = mountAuthorBlock(block, node);
+            entry.element = mountAuthorBlock(block.type, block.content, node);
         } else {
             const slot = createCollapsedAuthorButton(node.id, i);
             entry.element = slot;
