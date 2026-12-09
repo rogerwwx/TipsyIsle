@@ -283,3 +283,36 @@ test('captureReadingBookmark works across paginated DOM windows when older floor
     assert.match(frameEntry, /chatDomWindowCursor\(messages\.length,\s*visibleTailCount\)/);
     assert.match(frameEntry, /publishReadingBookmark\(bookmark\)/);
 });
+
+test('startup hydration slicing, bookmark lock release, preset cache, and single-timer interning hold', async () => {
+    clearLargeStringPool();
+    const realSetTimeout = globalThis.setTimeout;
+    let scheduledTimers = 0;
+    globalThis.setTimeout = ((fn, delay, ...args) => {
+        scheduledTimers += 1;
+        return realSetTimeout(fn, delay, ...args);
+    });
+    try {
+        const items = Array.from({ length: 12 }, (_, i) => `${String(i % 3).repeat(MIN_INTERN_STRING_CHARS + 32)}`);
+        internLargeStringsInPlace({ items });
+        assert.equal(scheduledTimers, 1);
+        assert.equal(largeStringPoolStats().entries, 3);
+    } finally {
+        globalThis.setTimeout = realSetTimeout;
+        clearLargeStringPool();
+    }
+
+    const [frameEntry, codecSrc] = await Promise.all([
+        fs.readFile(new URL('../src/compatibility/frame-entry.ts', import.meta.url), 'utf8'),
+        fs.readFile(new URL('../src/compatibility/chat-message-codec.ts', import.meta.url), 'utf8'),
+    ]);
+    assert.match(frameEntry, /const HISTORY_HYDRATION_BUDGET_MS = 8;/);
+    assert.match(frameEntry, /function drainHistoryHydration\(\)/);
+    assert.match(frameEntry, /const BOOKMARK_RELEASE_MAX_MS = 1600;/);
+    assert.match(frameEntry, /window\.addEventListener\('pointerdown', stopRestoringBookmark, \{ capture: true, passive: true \}\)/);
+    assert.match(frameEntry, /win\.addEventListener\('pointerdown', stopRestoringBookmark, \{ capture: true, passive: true \}\)/);
+    assert.match(frameEntry, /function syncNativePresetState\(next: CompatSnapshot, force = false\)/);
+    assert.match(frameEntry, /const rawVars = swipe === node\.activeSwipeIndex/);
+    assert.match(codecSrc, /Object\.keys\(resolved\)\.length \? structuredClone\(resolved\) : \{\}/);
+    assert.match(codecSrc, /topLevel && Object\.keys\(topLevel\)\.length \? structuredClone\(topLevel\) : \{\}/);
+});

@@ -20,11 +20,20 @@ export function messageBaibaiLeafId(node: ChatMessageNode, metadata: Record<stri
     return baibaiLeaf(extra, swipe)?.id;
 }
 export function messageExtra(node: ChatMessageNode, swipe = node.activeSwipeIndex, metadata?: Record<string, unknown>): Record<string, unknown> {
-    return structuredClone(routeExtra(node, sourceExtra(node, swipe)
-        ?? Object.fromEntries(Object.entries(node.extra ?? {}).filter(([key]) => !internalKeys.has(key))), metadata, swipe));
+    let base = sourceExtra(node, swipe);
+    if (!base && node.extra) {
+        for (const key of Object.keys(node.extra)) {
+            if (internalKeys.has(key)) continue;
+            base ??= {};
+            base[key] = node.extra[key];
+        }
+    }
+    const resolved = routeExtra(node, base ?? {}, metadata, swipe);
+    return Object.keys(resolved).length ? structuredClone(resolved) : {};
 }
 export function messageTopLevel(node: ChatMessageNode): Record<string, unknown> {
-    return structuredClone((node.extra?.helperTopLevel as Record<string, unknown> | undefined) ?? {});
+    const topLevel = node.extra?.helperTopLevel as Record<string, unknown> | undefined;
+    return topLevel && Object.keys(topLevel).length ? structuredClone(topLevel) : {};
 }
 export const hostHiddenKey = 'tipsy_host_hidden_messages';
 export const hostIllustrationKey = 'tipsy_host_illustrations';

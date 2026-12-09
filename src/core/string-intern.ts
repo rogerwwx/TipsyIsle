@@ -46,10 +46,9 @@ function evictOldest(): void {
     for (const item of bucket) totalChars -= item.length;
 }
 
-/** 若字符串长度 >= 4 KB，则返回共享的规范字符串实例（内容严格 ===）。 */
-export function internLargeString(value: string): string {
+function internLargeStringInternal(value: string, scheduleTimer: boolean): string {
     if (typeof value !== 'string' || value.length < MIN_INTERN_STRING_CHARS) return value;
-    scheduleIdleClear();
+    if (scheduleTimer) scheduleIdleClear();
     const key = fingerprint(value);
     const bucket = pool.get(key);
     if (bucket) {
@@ -75,6 +74,11 @@ export function internLargeString(value: string): string {
     return value;
 }
 
+/** 若字符串长度 >= 4 KB，则返回共享的规范字符串实例（内容严格 ===）。 */
+export function internLargeString(value: string): string {
+    return internLargeStringInternal(value, true);
+}
+
 const DEFAULT_SKIP_KEYS = new Set(['formatted', 'streamPreview']);
 
 /**
@@ -89,6 +93,7 @@ export function internLargeStringsInPlace<T>(
     if (!root || typeof root !== 'object') return root;
     const visited = new WeakSet<object>();
     const stack: unknown[] = [root];
+    let touched = false;
     while (stack.length) {
         const current = stack.pop();
         if (!current || typeof current !== 'object') continue;
@@ -98,7 +103,10 @@ export function internLargeStringsInPlace<T>(
             for (let i = 0; i < current.length; i++) {
                 const item = current[i];
                 if (typeof item === 'string') {
-                    if (item.length >= MIN_INTERN_STRING_CHARS) current[i] = internLargeString(item);
+                    if (item.length >= MIN_INTERN_STRING_CHARS) {
+                        current[i] = internLargeStringInternal(item, false);
+                        touched = true;
+                    }
                 } else if (item && typeof item === 'object') {
                     stack.push(item);
                 }
@@ -112,12 +120,16 @@ export function internLargeStringsInPlace<T>(
             if (skipKeys.has(key)) continue;
             const value = record[key];
             if (typeof value === 'string') {
-                if (value.length >= MIN_INTERN_STRING_CHARS) record[key] = internLargeString(value);
+                if (value.length >= MIN_INTERN_STRING_CHARS) {
+                    record[key] = internLargeStringInternal(value, false);
+                    touched = true;
+                }
             } else if (value && typeof value === 'object') {
                 stack.push(value);
             }
         }
     }
+    if (touched) scheduleIdleClear();
     return root;
 }
 

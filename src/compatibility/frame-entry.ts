@@ -333,8 +333,21 @@ function ensureRegexScriptsRef(presetObj: Record<string, any>): Record<string, a
     if (!Array.isArray(presetObj.extensions.regex_scripts)) presetObj.extensions.regex_scripts = [];
     return presetObj.extensions.regex_scripts;
 }
-function syncNativePresetState(next: CompatSnapshot) {
-    const incoming = structuredClone(next.assetCatalog.inUseNativePreset ?? {});
+let syncedNativePreset: unknown;
+let syncedPresets: CompatSnapshot['assetCatalog']['presets'] | undefined;
+let syncedLoadedPresetName: string | undefined;
+let nativePresetSynced = false;
+function syncNativePresetState(next: CompatSnapshot, force = false) {
+    const catalog = next.assetCatalog;
+    if (!force && nativePresetSynced
+        && syncedNativePreset === catalog.inUseNativePreset
+        && syncedPresets === catalog.presets
+        && syncedLoadedPresetName === catalog.loadedPresetName) return;
+    syncedNativePreset = catalog.inUseNativePreset;
+    syncedPresets = catalog.presets;
+    syncedLoadedPresetName = catalog.loadedPresetName;
+    nativePresetSynced = true;
+    const incoming = structuredClone(catalog.inUseNativePreset ?? {});
     for (const key of Object.keys(nativeOaiSettings)) if (!(key in incoming)) delete nativeOaiSettings[key];
     Object.assign(nativeOaiSettings, incoming);
     ensureRegexScriptsRef(nativeOaiSettings);
@@ -523,16 +536,41 @@ let bookmarkNeedsRestore = false;
 let readerActive = true;
 let followLatestLayout = false;
 let lastRead: { session: string; epoch: number | undefined; bookmark: ReadingBookmark } | undefined;
+const BOOKMARK_RELEASE_DELAY_MS = 400;
+const BOOKMARK_RELEASE_MAX_MS = 1600;
+const HISTORY_HYDRATION_BUDGET_MS = 8;
 let bookmarkReleaseTimer: ReturnType<typeof setTimeout> | undefined;
+let bookmarkReleaseDeadline = 0;
+const pendingHydrationIds = new Set<string>();
+let hydrationFrame = 0;
+function clearPendingHydrations() {
+    pendingHydrationIds.clear();
+    if (hydrationFrame) {
+        cancelAnimationFrame(hydrationFrame);
+        hydrationFrame = 0;
+    }
+}
+function scheduleHistoryHydration() {
+    if (!hydrationFrame && pendingHydrationIds.size) {
+        hydrationFrame = requestAnimationFrame(drainHistoryHydration);
+    }
+}
 history.scrollRestoration = 'manual';
 function stopRestoringBookmark() {
     clearTimeout(bookmarkReleaseTimer);
+    bookmarkReleaseDeadline = 0;
     restoringBookmark = undefined;
+    const hadPendingRestore = bookmarkNeedsRestore;
+    bookmarkNeedsRestore = false;
     followLatestLayout = false;
+    if (hadPendingRestore && pendingHydrationIds.size) scheduleHistoryHydration();
 }
 function releaseBookmarkAfterLayout() {
     clearTimeout(bookmarkReleaseTimer);
-    bookmarkReleaseTimer = setTimeout(stopRestoringBookmark, 400);
+    const now = Date.now();
+    if (!bookmarkReleaseDeadline) bookmarkReleaseDeadline = now + BOOKMARK_RELEASE_MAX_MS;
+    const delay = Math.max(0, Math.min(BOOKMARK_RELEASE_DELAY_MS, bookmarkReleaseDeadline - now));
+    bookmarkReleaseTimer = setTimeout(stopRestoringBookmark, delay);
 }
 let visibleTailCount = INITIAL_CHAT_DOM_WINDOW;
 let historyGateEl: HTMLElement | undefined;
@@ -584,9 +622,13 @@ function restoreReadingPosition() {
         const last = snapshot.messages.at(-1);
         const element = last && rows.get(last.id)?.element;
         if (element?.isConnected) window.scrollBy({ top: element.getBoundingClientRect().bottom - window.innerHeight, behavior: 'instant' });
+        if (pendingHydrationIds.size) scheduleHistoryHydration();
         return;
     }
-    if (!restoringBookmark && !bookmarkNeedsRestore) return;
+    if (!restoringBookmark && !bookmarkNeedsRestore) {
+        if (pendingHydrationIds.size) scheduleHistoryHydration();
+        return;
+    }
     bookmarkNeedsRestore = false;
     if (restoringBookmark) {
         const targetNode = snapshotMessageById.get(restoringBookmark.messageId);
@@ -605,6 +647,7 @@ function restoreReadingPosition() {
         if (Math.abs(adjustment) > 1) window.scrollBy({ top: adjustment, behavior: 'instant' });
         if (startupCompletedSession === snapshot.session) releaseBookmarkAfterLayout();
     } else if (window.scrollY) window.scrollTo({ top: 0, behavior: 'instant' });
+    if (pendingHydrationIds.size) scheduleHistoryHydration();
 }
 function prepareReadingBookmark(value: unknown) {
     stopRestoringBookmark();
@@ -718,7 +761,7 @@ async function finishStartupForSync(bindingToken: string) {
 }
 observeReadingActivity(window, readingActivity);
 window.addEventListener('scroll', scheduleReadingPosition, { passive: true });
-window.addEventListener('pointerdown', stopRestoringBookmark, { passive: true });
+window.addEventListener('pointerdown', stopRestoringBookmark, { capture: true, passive: true });
 window.addEventListener('resize', scheduleReadingPosition);
 const diagnostics: RuntimeDiagnostic[] = [];
 const deferredDeltas = new PendingCompatibilitySnapshot();
@@ -1100,6 +1143,7 @@ function applySnapshot(next: CompatSnapshot) {
         disposePopups();
         for (const row of rows.values()) disposeRow(row.element);
         rows.clear();
+        clearPendingHydrations();
         visibleTailCount = INITIAL_CHAT_DOM_WINDOW;
         historyGateEl?.remove();
         expandedHistorySlots.length = 0;
@@ -1114,7 +1158,7 @@ function applySnapshot(next: CompatSnapshot) {
             next.personas.find(item => item.avatar_id === next.activePersonaId)?.image,
         ]);
     }
-    syncNativePresetState(next);
+    syncNativePresetState(next, metadataReset);
     composerSendProxy.disabled = next.generating;
     if (!previous || previous.extensionVariables !== next.extensionVariables) {
         const settings = hostExtensionSettings(next);
@@ -1158,8 +1202,13 @@ function applySnapshot(next: CompatSnapshot) {
         const varsUnchanged = preserve && Array.isArray(target.variables) && target.variables.length === node.swipes.length
             && old.variables === node.variables && old.extra?.swipeVariables === node.extra?.swipeVariables;
         if (!varsUnchanged) {
-            target.variables = node.swipes.map((_, swipe) => structuredClone(normalizeMvuVariables((swipeVariables[swipe] ?? {}) as Record<string, unknown>).variables));
-            target.variables[node.activeSwipeIndex] = structuredClone(normalizeMvuVariables(node.variables).variables);
+            target.variables = node.swipes.map((_, swipe) => {
+                const rawVars = swipe === node.activeSwipeIndex
+                    ? node.variables
+                    : ((swipeVariables[swipe] ?? {}) as Record<string, unknown>);
+                const normalized = rawVars ? normalizeMvuVariables(rawVars).variables : {};
+                return Object.keys(normalized).length ? structuredClone(normalized) : {};
+            });
         }
         target.variables_initialized = node.swipes.map((_, swipe) => !!(node.extra?.tipsy_template_variables_initialized as Record<string, boolean> | undefined)?.[swipe]);
     });
@@ -1724,7 +1773,7 @@ const helper: Record<string, any> = {
         duringGenerating: () => snapshot.generating || generationTasks.size > 0,
         parseRegexFromString: (value: string) => { try { const match = /^\/([\s\S]*)\/([dgimsuvy]*)$/.exec(value); return match ? new RegExp(match[1], match[2]) : new RegExp(value); } catch { return null; } },
         saveSettings: async () => { await saveExtensionSettings(); await flush(); await request('template.save'); },
-        reloadChatWithoutEvents: async () => { await request('runtime.refresh'); for (const row of rows.values()) disposeRow(row.element); rows.clear(); renderMessages(); },
+        reloadChatWithoutEvents: async () => { await request('runtime.refresh'); for (const row of rows.values()) disposeRow(row.element); rows.clear(); clearPendingHydrations(); renderMessages(); },
         reloadAndRenderChatWithoutEvents: async () => {
             await helper.builtin.reloadChatWithoutEvents();
             for (const message of snapshot.messages) await emit(message.role === 'user' ? events.USER_MESSAGE_RENDERED : events.CHARACTER_MESSAGE_RENDERED, message.floor);
@@ -1882,7 +1931,7 @@ const helper: Record<string, any> = {
         // The upstream call is synchronous; publish the selection locally before the RPC round trip.
         snapshot.assetCatalog = { ...snapshot.assetCatalog, loadedPresetName: name, inUsePreset: structuredClone(selected.data),
             ...(selected.native ? { inUseNativePreset: structuredClone(selected.native) } : {}) };
-        syncNativePresetState(snapshot);
+        syncNativePresetState(snapshot, true);
         snapshot.regexCatalog = { ...snapshot.regexCatalog, presetId: selected.id,
             inUse: snapshot.regexCatalog.presets.find(preset => preset.id === selected.id)?.rules ?? [] };
         lastNotifiedPresetName = name;
@@ -2510,7 +2559,11 @@ function installApi(win: any, floor?: number, scriptId?: string, localScriptDocu
         win.addEventListener('DOMContentLoaded', expose, { once: true });
         cleanups.add(() => { win.removeEventListener('DOMContentLoaded', expose); setScriptOverlay(frameEl, false); });
     }
-    if (floor !== undefined) cleanups.add(observeReadingActivity(win, readingActivity));
+    if (floor !== undefined) {
+        cleanups.add(observeReadingActivity(win, readingActivity));
+        win.addEventListener('pointerdown', stopRestoringBookmark, { capture: true, passive: true });
+        cleanups.add(() => win.removeEventListener('pointerdown', stopRestoringBookmark, true));
+    }
     cleanups.add(observeSyncInteraction(win));
     const childSlashRegistration = slashRegistration(win, runAuthorSlash);
     cleanups.add(() => disposeSlashCommands(win));
@@ -2885,7 +2938,8 @@ function dehydrateRow(row: MessageRowState, rawLength: number) {
     row.hydrated = false;
     row.renderedSig = undefined;
 }
-function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][number]) {
+function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][number], syncNow = true) {
+    pendingHydrationIds.delete(node.id);
     if (!row.element.isConnected || streamViews.has(row.element)) return;
     const content = resolveRenderedMessageContent(node);
     const renderedSig = textSignature(content);
@@ -2898,8 +2952,10 @@ function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][numbe
     row.renderedSig = renderedSig;
     row.incomplete = incomplete;
     restore?.();
-    films.sync();
-    scheduleReadingPosition();
+    if (syncNow) {
+        films.sync();
+        scheduleReadingPosition();
+    }
 }
 const getStreamLoadingSprite = () => readingPresentation?.streamLoadingSprite ?? '';
 const scheduleFilms = () => films.schedule();
@@ -2974,6 +3030,42 @@ function expandCollapsedAuthorBlock(slot: HTMLElement, messageId: string, blockI
     films.sync();
     scheduleReadingPosition();
 }
+/** 按帧时间预算从离视口中心最近的历史楼层开始水合，避免刚进对话时整批同步解析与反复重排卡住滑动。 */
+function drainHistoryHydration() {
+    hydrationFrame = 0;
+    if (!showMessages || !readerActive || !window.innerHeight || !snapshot || bookmarkNeedsRestore) return;
+    const vh = window.innerHeight;
+    const center = vh * 0.5;
+    const pad = vh * 1.4;
+    const candidates: Array<{ id: string; row: MessageRowState; node: CompatSnapshot['messages'][number]; distance: number }> = [];
+    for (const id of [...pendingHydrationIds]) {
+        const row = rows.get(id);
+        const node = snapshotMessageById.get(id);
+        if (!row || !node || !row.element.isConnected || row.hydrated) {
+            pendingHydrationIds.delete(id);
+            continue;
+        }
+        const rect = row.element.getBoundingClientRect();
+        if (rect.bottom < -pad || rect.top > vh + pad) {
+            pendingHydrationIds.delete(id);
+            continue;
+        }
+        candidates.push({ id, row, node, distance: Math.abs((rect.top + rect.bottom) * 0.5 - center) });
+    }
+    candidates.sort((left, right) => left.distance - right.distance);
+    const started = performance.now();
+    let hydratedAny = false;
+    for (const item of candidates) {
+        if (hydratedAny && performance.now() - started >= HISTORY_HYDRATION_BUDGET_MS) break;
+        hydrateRow(item.row, item.node, false);
+        hydratedAny = true;
+    }
+    if (hydratedAny) {
+        films.sync();
+        scheduleReadingPosition();
+    }
+    if (pendingHydrationIds.size) scheduleHistoryHydration();
+}
 const historyRowObserver = new IntersectionObserver(entries => {
     if (!showMessages || !window.innerHeight || !snapshot) return;
     for (const entry of entries) {
@@ -2983,11 +3075,15 @@ const historyRowObserver = new IntersectionObserver(entries => {
         const node = snapshotMessageById.get(id);
         if (!row || !node) continue;
         if (entry.isIntersecting) {
-            if (!row.hydrated) hydrateRow(row, node);
-        } else if (!row.inRenderWindow && row.hydrated) {
-            dehydrateRow(row, node.content.length);
+            if (!row.hydrated) pendingHydrationIds.add(id);
+        } else {
+            pendingHydrationIds.delete(id);
+            if (!row.inRenderWindow && row.hydrated) {
+                dehydrateRow(row, node.content.length);
+            }
         }
     }
+    if (pendingHydrationIds.size) scheduleHistoryHydration();
 }, { root: document, rootMargin: '140% 0px' });
 const messageActionUpdates = new WeakMap<HTMLElement, () => void>();
 const messageFrames = new Map<string, HTMLIFrameElement>();
@@ -3506,6 +3602,8 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
 
 function disposeRow(element: HTMLElement) {
     historyRowObserver.unobserve(element);
+    const rowId = rowIds.get(element);
+    if (rowId) pendingHydrationIds.delete(rowId);
     rowIds.delete(element);
     liveMetricTargets.delete(element);
     refreshLiveMetricsTimer();
@@ -3630,7 +3728,7 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
     extensionOverlayVisible = false;
     lastPublishedOverlay = false;
     document.documentElement.toggleAttribute('data-compat-popup', nativePopupVisible);
-    for (const row of rows.values()) disposeRow(row.element); rows.clear();
+    for (const row of rows.values()) disposeRow(row.element); rows.clear(); clearPendingHydrations();
     films.sync([], '');
     const retained = new Set(scriptsFromTrees(next.scriptTrees.global).filter(script => script.enabled).map(script => script.id));
     if (snapshot.assetCatalog.loadedPresetName === next.assetCatalog.loadedPresetName) {
@@ -3819,7 +3917,7 @@ window.addEventListener('message', event => {
         const wasReading = readerActive;
         readerActive = data.readingActive !== false;
         showMessages = data.visible === true;
-        if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); historyGateEl?.remove(); expandedHistorySlots.length = 0; }
+        if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); clearPendingHydrations(); historyGateEl?.remove(); expandedHistorySlots.length = 0; }
         else if (!wasVisible && initialized && !switchingSession && data.session === snapshot?.session) {
             if (!followLatestLayout) prepareReadingBookmark(lastRead?.session === snapshot.session && lastRead.epoch === snapshot.branchEpoch ? lastRead.bookmark : data.readingBookmark);
             renderMessages();
