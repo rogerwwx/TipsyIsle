@@ -2801,6 +2801,7 @@ async function refreshScripts() {
                 running.frame.contentWindow.dispatchEvent(new Event('pagehide'));
                 childDisposers.get(running.frame.contentWindow)?.();
             }
+            setScriptOverlay(running.frame, false);
             children.delete(running.frame); running.frame.remove(); runningScripts.delete(id); scriptFailures.delete(id); scriptButtons.delete(id); scriptInfo.delete(id);
             reportComponent('script', running.source, 'removed');
         } else {
@@ -3624,6 +3625,7 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
             running.frame.contentWindow.dispatchEvent(new Event('pagehide'));
             childDisposers.get(running.frame.contentWindow)?.();
         }
+        coveringScriptFrames.delete(running.frame);
         children.delete(running.frame); running.frame.remove(); runningScripts.delete(id);
         reportComponent('script', running.source, 'removed');
         scriptButtons.delete(id); scriptInfo.delete(id);
@@ -3642,6 +3644,7 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
     if (token !== bindingToken) return;
     switchingSession = false; initialized = true; renderMessages();
     outer.postMessage({ kind: 'compat:ready', token }, '*');
+    publishOverlayVisibility();
     publishExtensionMenu();
     startupEventsTask = emit(events.CHAT_CHANGED, snapshot.session).catch(error => diagnostic('会话切换事件', error));
     await startupEventsTask;
@@ -3654,7 +3657,10 @@ const coveringScriptFrames = new Set<Element>();
 let lastPublishedOverlay = false;
 function publishOverlayVisibility() {
     document.documentElement.toggleAttribute('data-compat-popup', nativePopupVisible);
-    const scriptOverlayVisible = [...coveringScriptFrames].some(el => el.isConnected);
+    for (const el of coveringScriptFrames) {
+        if (!el.isConnected) coveringScriptFrames.delete(el);
+    }
+    const scriptOverlayVisible = coveringScriptFrames.size > 0;
     const visible = nativePopupVisible || extensionOverlayVisible || scriptOverlayVisible;
     if (!snapshot?.session) return;
     if (visible === lastPublishedOverlay) return;

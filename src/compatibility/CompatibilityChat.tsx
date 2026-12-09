@@ -120,7 +120,7 @@ export function CompatibilityChat({ session, visible = true, readingActive = tru
     return <>{preparing && !popupOpen && <div className="ttm-compatibility-loading-cover"><CompatibilityLoading key={`${session}:${epoch}`} stage={startupStage} /></div>}
         {extensionPanel && <button type="button" className="ttm-btn-secondary ttm-extension-panel-close" onClick={closeExtensionPanel}>返回聊天</button>}
         {(popupOpen || panelOverlay) && visible && <div className="ttm-compatibility-chat" aria-hidden="true" />}
-        {visible && !preparing && <CompatibilityFilms key={`${session}:${epoch}`} frame={frame} session={session} showStage={!popupOpen} />}
+        {visible && !preparing && <CompatibilityFilms key={`${session}:${epoch}`} frame={frame} session={session} showStage={!popupOpen && !panelOverlay} />}
         <iframe key={epoch} ref={frame} hidden={!frameVisible} style={!frameVisible ? { display: 'none' } : undefined} aria-hidden={(preparing && !popupOpen) || !frameVisible} {...(preparing && !popupOpen ? { inert: '', tabIndex: -1 } : {})} onLoad={() => {
         publishPresentation();
         publishView();

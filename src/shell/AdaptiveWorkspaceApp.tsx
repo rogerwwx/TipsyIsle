@@ -144,9 +144,15 @@ export function AdaptiveWorkspaceApp() {
     useEffect(() => {
         if (workspaceReady && needsFirstRunGuide()) { rememberFirstRunGuide(); setGuide('welcome'); }
     }, [workspaceReady]);
+    const [initializationError, setInitializationError] = useState('');
+    const [inspectorTab, setInspectorTab] = useState<InspectorTab>('schema-settings');
+    const [mobileTab, setMobileTab] = useState<WorkspaceTab>('chat');
+    const [homeOpen, setHomeOpen] = useState(true);
+    const [nightShelf, setNightShelf] = useState(false);
     useLayoutEffect(() => {
         if (!workspaceReady) return;
         const bars = document.querySelectorAll<HTMLElement>('.ttm-composer-quickbar, .ttm-composer-hint');
+        const mobileNavSelector = '.ttm-app-root > .ttm-mobile-nav-shell .ttm-mobile-navbar';
         const measure = () => {
             bars.forEach(bar => {
                 const value = `${bar.scrollHeight}px`;
@@ -155,17 +161,23 @@ export function AdaptiveWorkspaceApp() {
             const conversation = document.querySelector<HTMLElement>('.ttm-active-conversation');
             const composerRow = document.querySelector<HTMLElement>('.ttm-active-conversation > .ttm-composer > .ttm-composer-row');
             if (conversation && composerRow) {
-                const clearance = `${Math.ceil(composerRow.getBoundingClientRect().height) + 16}px`;
-                if (conversation.style.getPropertyValue('--ti-composer-clearance') !== clearance) {
-                    conversation.style.setProperty('--ti-composer-clearance', clearance);
+                const composerHeight = Math.ceil(composerRow.getBoundingClientRect().height);
+                if (composerHeight > 0) {
+                    const clearance = `${composerHeight + 16}px`;
+                    if (conversation.style.getPropertyValue('--ti-composer-clearance') !== clearance) {
+                        conversation.style.setProperty('--ti-composer-clearance', clearance);
+                    }
                 }
             }
             const appRoot = document.querySelector<HTMLElement>('.ttm-app-root');
-            const mobileNav = document.querySelector<HTMLElement>('.ttm-mobile-navbar');
+            const mobileNav = document.querySelector<HTMLElement>(mobileNavSelector);
             if (appRoot && mobileNav) {
-                const navHeight = `${Math.ceil(mobileNav.getBoundingClientRect().height)}px`;
-                if (appRoot.style.getPropertyValue('--ti-mobile-nav-height') !== navHeight) {
-                    appRoot.style.setProperty('--ti-mobile-nav-height', navHeight);
+                const measuredNav = Math.ceil(mobileNav.getBoundingClientRect().height);
+                if (measuredNav > 0) {
+                    const navHeight = `${measuredNav}px`;
+                    if (appRoot.style.getPropertyValue('--ti-mobile-nav-height') !== navHeight) {
+                        appRoot.style.setProperty('--ti-mobile-nav-height', navHeight);
+                    }
                 }
             }
         };
@@ -173,17 +185,12 @@ export function AdaptiveWorkspaceApp() {
         const mutations = new MutationObserver(measure);
         bars.forEach(bar => { observer.observe(bar); mutations.observe(bar, { subtree: true, childList: true, characterData: true }); });
         const composerRow = document.querySelector<HTMLElement>('.ttm-active-conversation > .ttm-composer > .ttm-composer-row');
-        const mobileNav = document.querySelector<HTMLElement>('.ttm-mobile-navbar');
+        const mobileNav = document.querySelector<HTMLElement>(mobileNavSelector);
         if (composerRow) observer.observe(composerRow);
         if (mobileNav) observer.observe(mobileNav);
         measure();
         return () => { observer.disconnect(); mutations.disconnect(); };
     }, [workspaceReady, state.activeChatId, state.sessionKind, homeOpen, nightShelf, mobileTab]);
-    const [initializationError, setInitializationError] = useState('');
-    const [inspectorTab, setInspectorTab] = useState<InspectorTab>('schema-settings');
-    const [mobileTab, setMobileTab] = useState<WorkspaceTab>('chat');
-    const [homeOpen, setHomeOpen] = useState(true);
-    const [nightShelf, setNightShelf] = useState(false);
     const [inspectorOpen, setInspectorOpen] = useState(false);
     const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
     const libraryFilters = useLibraryFilters(state.characters);
@@ -224,7 +231,6 @@ export function AdaptiveWorkspaceApp() {
     }, [workspaceReady, inspectorVisible, inspectorTab, lorebookHitsOpen, assetDialog?.kind]);
     const openAppearance = useCallback((mode: 'editor' | 'packages' = 'editor') => {
         if (compactLayout) {
-            restoreReadingControls();
             setMobileAppearanceMode(mode);
             setAppearanceOpen(false);
             setNightShelf(false);
@@ -236,7 +242,7 @@ export function AdaptiveWorkspaceApp() {
         } else {
             setAppearanceOpen(mode);
         }
-    }, [compactLayout, restoreReadingControls]);
+    }, [compactLayout]);
     useEffect(() => {
         if (compactLayout && appearanceOpen) {
             setMobileAppearanceMode(appearanceOpen);
@@ -249,20 +255,19 @@ export function AdaptiveWorkspaceApp() {
     }, [compactLayout, appearanceOpen, mobileTab, mobileAppearanceMode]);
     const openInspector = (tab: InspectorTab | 'theme-studio') => {
         if (tab === 'theme-studio') { openAppearance('packages'); return; }
-        restoreReadingControls();
         setInspectorTab(tab);
         setInspectorOpen(true);
         setMobileTab('inspector');
     };
-    const closeInspector = () => { setInspectorOpen(false); setMobileTab('chat'); };
+    const closeInspector = () => { compactReadingControls(); setInspectorOpen(false); setMobileTab('chat'); };
     const showHome = () => {
-        restoreReadingControls(); setNightShelf(false); setHomeOpen(true); setHistoryOpen(false); setToolsOpen(false); setStoryConversationAnchor(undefined); closeInspector();
+        setNightShelf(false); setHomeOpen(true); setHistoryOpen(false); setToolsOpen(false); setStoryConversationAnchor(undefined); closeInspector();
     };
     const resumeConversation = () => {
         setNightShelf(workspaceStore.getState().sessionKind === 'free'); setHomeOpen(false); setStoryConversationAnchor(undefined); closeInspector();
     };
     const showNightList = () => {
-        restoreReadingControls(); setNightShelf(true); setSidebarCollapsed(false); setInspectorOpen(false);
+        setNightShelf(true); setSidebarCollapsed(false); setInspectorOpen(false);
         setHistoryOpen(false); setToolsOpen(false); setStoryConversationAnchor(undefined); setMobileTab(compactLayout ? 'free' : 'chat');
         if (workspaceStore.getState().sessionKind === 'free') setHomeOpen(false);
     };
@@ -489,11 +494,11 @@ export function AdaptiveWorkspaceApp() {
     };
     const composer = useConversationComposer(state, canPlay, needsConnection, () => openSettings('connection'));
     const showLibrary = () => {
-        restoreReadingControls(); setNightShelf(false); setSidebarCollapsed(false); setInspectorOpen(false); setStoryConversationAnchor(undefined); setMobileTab('characters');
+        setNightShelf(false); setSidebarCollapsed(false); setInspectorOpen(false); setStoryConversationAnchor(undefined); setMobileTab('characters');
         if (isFree && !compactLayout) setHomeOpen(true);
     };
     const navigateGuide = (step: GuideStep) => {
-        restoreReadingControls(); setHistoryOpen(false); setToolsOpen(false);
+        setHistoryOpen(false); setToolsOpen(false);
         if (step === 'import' || step === 'story-save' || (step === 'play' && !hasStory)) {
             setDeleteSelection(null);
             if (step === 'play') { setCharacterSearch(''); setCharacterTag(''); }
@@ -502,6 +507,7 @@ export function AdaptiveWorkspaceApp() {
         else if (step === 'connection') openSettings('connection');
         else if (step === 'model-chat' || (step === 'history' && isFree)) showHome();
         else if (step !== 'reading-colors') resumeConversation();
+        restoreReadingControls();
     };
     const replayGuide = () => { rememberFirstRunGuide(); setGuide('welcome'); };
     const advancedTools = !isFree && <>
@@ -642,7 +648,7 @@ export function AdaptiveWorkspaceApp() {
         onDelete={ids => removeChats(ids, 'character')}
         onSave={(anchor, mode) => setStorySave({ anchor, mode })} />;
 
-    const inChatView = !showingHome && !showingNightEmpty && mobileTab === 'chat';
+    const inChatView = !showingHome && !showingNightEmpty && (!compactLayout || mobileTab === 'chat');
 
     return (
         <div
@@ -707,7 +713,7 @@ export function AdaptiveWorkspaceApp() {
 
                 <main
                     id="tipsy-isle-stage"
-                    className={`ttm-center-stage ${mobileTab === 'chat' ? 'is-mobile-active' : ''} ${reading && !showingHome ? 'is-reading' : ''}`}
+                    className={`ttm-center-stage ${mobileTab === 'chat' ? 'is-mobile-active' : ''} ${reading && inChatView ? 'is-reading' : ''}`}
                 >
                     <header className="ttm-conversation-header" data-ti-shell="conversation">
                         {!showingHome && isFree && compactLayout && <button className="ttm-btn-ghost ttm-night-back" type="button" onClick={showNightList}>
@@ -839,7 +845,7 @@ export function AdaptiveWorkspaceApp() {
                     : <WorkspaceWorldbookPanel state={state} assetMenu={assetMenu} openAssetMenu={openAssetMenu} activeLorebooks={activeLorebooks} lorebookHitsOpen={lorebookHitsOpen} setLorebookHitsOpen={setLorebookHitsOpen} importing={importing} onImportWorldbook={chooseWorldbookFile} />}
             </AnchoredDialog>}
             {guide === 'tour' && <OnboardingTour hasStory={hasStory} hasCards={state.characters.length > 0} onNavigate={navigateGuide} onFinish={() => setGuide(null)} />}
-            <div className="ttm-mobile-nav-shell" aria-hidden={reading && !showingHome && mobileTab === 'chat'} {...(reading && !showingHome && mobileTab === 'chat' ? { inert: '' } : {})}>
+            <div className="ttm-mobile-nav-shell" aria-hidden={reading && inChatView} {...(reading && inChatView ? { inert: '' } : {})}>
             <div className="ttm-mobile-nav-clip"><nav className="ttm-mobile-navbar" data-ti-shell="navigation" data-ti-area="mobile" aria-label="主导航">
                 {shellParts('mobile')}
             </nav>

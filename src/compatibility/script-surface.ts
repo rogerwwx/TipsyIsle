@@ -47,7 +47,7 @@ export interface ScriptSurfaceRect {
     height: number;
 }
 
-/** Checks whether a script element renders an opaque secondary page or center-covering panel. */
+/** 判断脚本内元素是否为不透明二级页面或覆盖居中区域的面板。 */
 export function isCoveringScriptElement(
     style: Pick<OverlayCheckStyle, 'backgroundColor' | 'backgroundImage' | 'backdropFilter'>,
     rect: ScriptSurfaceRect,
@@ -94,22 +94,30 @@ export function exposeScriptSurface(frame: HTMLIFrameElement, onOverlayChange?: 
             if (['SCRIPT', 'STYLE', 'LINK', 'META'].includes(element.tagName)) continue;
             const style = win.getComputedStyle(element);
             const parentIgnoresPointer = element.parentElement && win.getComputedStyle(element.parentElement).pointerEvents === 'none';
-            if (element.parentElement !== doc.body && !['fixed', 'absolute'].includes(style.position) && !parentIgnoresPointer) continue;
+            const tracksRegion = !fullSurface && (element.parentElement === doc.body || ['fixed', 'absolute'].includes(style.position) || !!parentIgnoresPointer);
+            if (!tracksRegion && !(fullSurface && !covering)) continue;
             if (style.pointerEvents === 'none' || style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) continue;
-            if (element.checkVisibility && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
-            const rect = element.getBoundingClientRect();
-            if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= width || rect.top >= height) continue;
-            if (element !== doc.body && element !== doc.documentElement && isCoveringScriptElement({
+            const backdrop = {
                 backgroundColor: style.backgroundColor,
                 backgroundImage: style.backgroundImage,
                 backdropFilter: style.backdropFilter,
-            }, rect, { width, height })) {
+            };
+            if (!tracksRegion && !hasVisibleBackdrop(backdrop)) continue;
+            if (element.checkVisibility && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
+            const rect = element.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= width || rect.top >= height) continue;
+            if (!covering && isCoveringScriptElement(backdrop, rect, { width, height })) {
                 covering = true;
+            }
+            if (fullSurface) {
+                if (covering) break;
+                continue;
             }
             if (rect.left <= 0 && rect.top <= 0 && rect.right >= width && rect.bottom >= height) {
                 // A fitted iframe already limits the hit area. A redundant clip cuts off its own shadow.
                 fullSurface = true;
-                break;
+                if (covering) break;
+                continue;
             }
             const shadow = shadowOutset(style.boxShadow);
             const scaleX = element instanceof win.HTMLElement && element.offsetWidth ? rect.width / element.offsetWidth : 1;
