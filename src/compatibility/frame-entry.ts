@@ -1,4 +1,4 @@
-import { preloadsMessageHtml } from './render-settings';
+import { CHAT_DOM_WINDOW_STEP, INITIAL_CHAT_DOM_WINDOW, computeChatDomWindow, needsVueRuntime, preloadsMessageHtml } from './render-settings';
 import { contentHash } from '../pipeline/content-hash';
 import { createAvatarUrlCache } from './avatar-cache';
 import { storySpeakerName } from '../core/story-identity';
@@ -519,10 +519,60 @@ function releaseBookmarkAfterLayout() {
     clearTimeout(bookmarkReleaseTimer);
     bookmarkReleaseTimer = setTimeout(stopRestoringBookmark, 400);
 }
+let visibleTailCount = INITIAL_CHAT_DOM_WINDOW;
+let historyGateEl: HTMLElement | undefined;
+function ensureFloorInDomWindow(floor: number): boolean {
+    if (!snapshot || floor <= 0) return false;
+    const { windowStart } = computeChatDomWindow(snapshot.messages.length, visibleTailCount);
+    if (floor >= windowStart) return false;
+    visibleTailCount = Math.max(visibleTailCount, snapshot.messages.length - floor + 5);
+    return true;
+}
+function ensureHistoryGate(hiddenCount: number, anchorNodeId: string | undefined): HTMLElement {
+    if (!historyGateEl) {
+        historyGateEl = document.createElement('div');
+        historyGateEl.className = 'compat-history-gate';
+        historyGateEl.setAttribute('role', 'region');
+        historyGateEl.setAttribute('aria-label', '历史楼层折叠控制');
+    }
+    const step = Math.min(CHAT_DOM_WINDOW_STEP, hiddenCount);
+    historyGateEl.replaceChildren();
+    const note = document.createElement('span');
+    note.className = 'compat-history-gate-note';
+    note.textContent = `已收起较早的 ${hiddenCount} 楼（模型上下文与记忆仍完整保留）`;
+    const actions = document.createElement('div');
+    actions.className = 'compat-history-gate-actions';
+    const expandWithAnchor = (nextCount: number) => {
+        const anchorEl = anchorNodeId ? rows.get(anchorNodeId)?.element : undefined;
+        const restore = anchorEl ? preserveReadingAnchor(anchorEl) : undefined;
+        visibleTailCount = nextCount;
+        renderMessages();
+        restore?.();
+    };
+    const loadMore = document.createElement('button');
+    loadMore.type = 'button';
+    loadMore.className = 'compat-history-gate-btn is-primary';
+    loadMore.textContent = `加载更早 ${step} 楼`;
+    loadMore.onclick = () => expandWithAnchor(visibleTailCount + CHAT_DOM_WINDOW_STEP);
+    const loadAll = document.createElement('button');
+    loadAll.type = 'button';
+    loadAll.className = 'compat-history-gate-btn';
+    loadAll.textContent = '全部展开';
+    loadAll.onclick = () => expandWithAnchor(snapshot.messages.length);
+    actions.append(loadMore, loadAll);
+    historyGateEl.append(note, actions);
+    return historyGateEl;
+}
 function restoreReadingPosition() {
     if (!showMessages || !window.innerHeight) return;
     if (!restoringBookmark && !bookmarkNeedsRestore) return;
     bookmarkNeedsRestore = false;
+    if (restoringBookmark) {
+        const targetNode = snapshotMessageById.get(restoringBookmark.messageId);
+        if (targetNode && !rows.has(targetNode.id) && ensureFloorInDomWindow(targetNode.floor)) {
+            renderMessages();
+        }
+    }
     let row = restoringBookmark && rows.get(restoringBookmark.messageId)?.element;
     if (!row || row.dataset.readingSwipe !== restoringBookmark?.swipeId) {
         const last = snapshot.messages.at(-1);
@@ -1009,6 +1059,9 @@ function applySnapshot(next: CompatSnapshot) {
         disposePopups();
         for (const row of rows.values()) disposeRow(row.element);
         rows.clear();
+        visibleTailCount = INITIAL_CHAT_DOM_WINDOW;
+        historyGateEl?.remove();
+        expandedHistorySlots.length = 0;
         chat.length = 0;
         pendingVariableWrites.clear();
     }
@@ -1061,8 +1114,12 @@ function applySnapshot(next: CompatSnapshot) {
             is_user: node.role === 'user', is_system: preserve && hidden === hostMessageHidden(old, previous.chatMetadata) ? target.is_system : hidden, swipe_id: node.activeSwipeIndex,
             swipes: node.swipes.map((s, i) => i === node.activeSwipeIndex ? mes : typeof s === 'string' ? s : s.content), extra,
             swipe_info: node.swipes.map((_, swipe) => ({ extra: messageExtra(node, swipe, next.chatMetadata) })) });
-        target.variables = node.swipes.map((_, swipe) => structuredClone(normalizeMvuVariables((swipeVariables[swipe] ?? {}) as Record<string, unknown>).variables));
-        target.variables[node.activeSwipeIndex] = structuredClone(normalizeMvuVariables(node.variables).variables);
+        const varsUnchanged = preserve && Array.isArray(target.variables) && target.variables.length === node.swipes.length
+            && old.variables === node.variables && old.extra?.swipeVariables === node.extra?.swipeVariables;
+        if (!varsUnchanged) {
+            target.variables = node.swipes.map((_, swipe) => structuredClone(normalizeMvuVariables((swipeVariables[swipe] ?? {}) as Record<string, unknown>).variables));
+            target.variables[node.activeSwipeIndex] = structuredClone(normalizeMvuVariables(node.variables).variables);
+        }
         target.variables_initialized = node.swipes.map((_, swipe) => !!(node.extra?.tipsy_template_variables_initialized as Record<string, boolean> | undefined)?.[swipe]);
     });
     }
@@ -2611,10 +2668,12 @@ function createChild(html: string, floor?: number, script?: CardScript, componen
     frame.name = frame.id;
     if (!script) void emit(iframeEvents.MESSAGE_IFRAME_RENDER_STARTED, frame.id).catch(error => diagnostic('前端界面渲染开始', error));
     const bootstrap = `<script>parent.__compatInstall(window,${floor ?? 'undefined'},${safeJson(script?.id ?? '')});window.addEventListener('error',e=>{if(!e.error&&/^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications[.])$/.test(e.message)){console.warn(e.message);return;}__compatReport(e.error||[e.message,e.filename&&e.filename+':'+e.lineno+':'+e.colno].filter(Boolean).join('\\n'));parent.__compatScriptDone(${safeJson(id)},e.message||'脚本加载失败');});window.addEventListener('unhandledrejection',e=>{__compatReport(e.reason);parent.__compatScriptDone(${safeJson(id)},String(e.reason));});<\/script>`;
-    // Vue's DOM renderer captures document at load time. Load the official full
-    // browser build in each child realm; sharing the parent's Vue breaks mount()
-    // selectors and runtime template compilation in message/script iframes.
-    const vueRuntime = `${authorBrowserRuntime}<script src="${vueBrowserRuntimeUrl}"></script>`;
+    // Vue's DOM renderer captures document at load time. Only inject Vue into
+    // script frames or message HTML that actually uses Vue syntax, and skip the
+    // popover polyfill when the host WebView already provides native Popover API.
+    const needsPopoverPolyfill = typeof HTMLElement === 'undefined' || !('popover' in HTMLElement.prototype);
+    const shouldInjectVue = Boolean(script) || needsVueRuntime(html);
+    const vueRuntime = `${needsPopoverPolyfill ? authorBrowserRuntime : ''}${shouldInjectVue ? `<script src="${vueBrowserRuntimeUrl}"></script>` : ''}`;
     const head = `<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>@layer tipsy-reader {:where(html){font-size:16px;-webkit-text-size-adjust:100%;text-size-adjust:100%}:where(body){margin:0;background:transparent;color:var(--reader-text,#252d3b);font-family:var(--reader-font,system-ui);font-size:var(--reader-size,16px);line-height:var(--reader-leading,1.9);overflow-wrap:normal;overflow-x:hidden}:where(body > *){min-width:0}}</style>${bootstrap}${vueRuntime}${importMap(script?.content ?? html)}`;
     const content = script ? `<script type="module" onerror="parent.__compatScriptDone('${id}','脚本模块加载失败')">\n${escapeScript(script.content)}\n;await __compatReady();parent.__compatScriptDone(${safeJson(id)});</script>` : html;
     const ready = script ? '' : `<script>window.addEventListener('DOMContentLoaded',()=>{__compatReady().then(()=>parent.__compatMessageReady(${safeJson(id)})).catch(__compatReport);(${observeFrameHeight.toString()})(height=>parent.__compatResize(${safeJson(id)},height),parent);},{once:true});</script>`;
@@ -2754,6 +2813,7 @@ function dehydrateRow(row: MessageRowState, rawLength: number) {
     row.measuredHeight = estimate;
     disposeRowBody(row.body);
     row.body.replaceChildren();
+    pruneExpandedHistorySlots();
     row.body.classList.add('compat-defer-paint', 'compat-dehydrated');
     row.body.style.setProperty('--compat-row-estimate', `${Math.max(72, Math.ceil(estimate))}px`);
     row.hydrated = false;
@@ -2783,6 +2843,44 @@ function mountAuthorBlock(block: { type: 'html' | 'mixed'; content: string }, no
     loader.wrapper.dataset.blockType = block.type;
     return loader.wrapper;
 }
+const MAX_EXPANDED_HISTORY_BLOCKS = 6;
+type ExpandedHistorySlot = { messageId: string; blockIndex: number; element: HTMLElement };
+const expandedHistorySlots: ExpandedHistorySlot[] = [];
+function createCollapsedAuthorButton(messageId: string, blockIndex: number): HTMLButtonElement {
+    const slot = document.createElement('button');
+    slot.type = 'button';
+    slot.className = 'compat-deferred-author';
+    slot.textContent = '互动界面（超出渲染深度，点击临时展开）';
+    slot.onclick = () => expandCollapsedAuthorBlock(slot, messageId, blockIndex);
+    return slot;
+}
+function pruneExpandedHistorySlots() {
+    for (let i = expandedHistorySlots.length - 1; i >= 0; i--) {
+        if (!expandedHistorySlots[i].element.isConnected) expandedHistorySlots.splice(i, 1);
+    }
+}
+function evictExcessExpandedHistorySlots() {
+    pruneExpandedHistorySlots();
+    while (expandedHistorySlots.length > MAX_EXPANDED_HISTORY_BLOCKS) {
+        const offscreenIdx = expandedHistorySlots.findIndex(item => !isElementNearViewport(item.element, 0.25));
+        const evictIdx = offscreenIdx >= 0 ? offscreenIdx : 0;
+        const [evicted] = expandedHistorySlots.splice(evictIdx, 1);
+        const row = rows.get(evicted.messageId);
+        if (!evicted.element.isConnected || !row) continue;
+        const placeholder = createCollapsedAuthorButton(evicted.messageId, evicted.blockIndex);
+        const h = evicted.element.offsetHeight;
+        if (h > 64) placeholder.style.minBlockSize = `${Math.ceil(h)}px`;
+        const restore = evicted.element.getBoundingClientRect().top < 0 ? preserveReadingAnchor(evicted.element) : undefined;
+        disposeElementResources(evicted.element);
+        evicted.element.replaceWith(placeholder);
+        const entries = bodyBlockEntries.get(row.body);
+        if (entries?.[evicted.blockIndex]?.element === evicted.element) {
+            entries[evicted.blockIndex].element = placeholder;
+            entries[evicted.blockIndex].isDeferred = true;
+        }
+        restore?.();
+    }
+}
 function expandCollapsedAuthorBlock(slot: HTMLElement, messageId: string, blockIndex: number) {
     if (!slot.isConnected) return;
     const node = snapshotMessageById.get(messageId);
@@ -2801,6 +2899,10 @@ function expandCollapsedAuthorBlock(slot: HTMLElement, messageId: string, blockI
     const restore = preserveReadingAnchor(slot);
     slot.replaceWith(mounted);
     restore();
+    if (!row.inRenderWindow) {
+        expandedHistorySlots.push({ messageId, blockIndex, element: mounted });
+        evictExcessExpandedHistorySlots();
+    }
     films.sync();
     scheduleReadingPosition();
 }
@@ -2848,18 +2950,21 @@ function renderMessages(previous?: CompatSnapshot) {
     const userAvatar = snapshot.personas.find(item => item.avatar_id === snapshot.activePersonaId)?.image;
     avatarUrls.prune([characterAvatar, userAvatar]);
     const messages = snapshot.messages;
+    const { windowStart, hiddenCount } = computeChatDomWindow(messages.length, visibleTailCount);
+    const visibleMessages = messages.length > 0
+        ? (hiddenCount > 0 ? [messages[0], ...messages.slice(windowStart)] : messages)
+        : [];
     const prior = previous?.messages;
-    const samePrefix = !!prior && rows.size === prior.length && prior.length <= messages.length && prior.every((node, index) => node.id === messages[index].id);
-    if (!samePrefix) {
-        const activeIds = new Set(messages.map(message => message.id));
-        for (const [id, row] of rows) {
-            if (!activeIds.has(id)) { disposeRow(row.element); rows.delete(id); }
-        }
+    const priorById = prior ? new Map(prior.map(item => [item.id, item])) : undefined;
+    const activeIds = new Set(visibleMessages.map(message => message.id));
+    for (const [id, row] of rows) {
+        if (!activeIds.has(id)) { disposeRow(row.element); rows.delete(id); }
     }
-    let canRetry = false;
-    for (const [index, node] of messages.entries()) {
-        if (node.role === 'assistant') canRetry = node.floor > 0;
-        const oldNode = samePrefix ? prior[index] : undefined;
+    let seenAssistantAfterOpening = hiddenCount > 0 && messages.slice(1, windowStart).some(item => item.role === 'assistant');
+    for (const node of visibleMessages) {
+        if (node.role === 'assistant' && node.floor > 0) seenAssistantAfterOpening = true;
+        const canRetry = node.floor > 0 && seenAssistantAfterOpening;
+        const oldNode = priorById?.get(node.id);
         const oldRow = rows.get(node.id);
         const inRenderWindow = preloadsMessageHtml(node.floor, messages.length, snapshot.helperRenderDepth);
         if (oldRow && oldNode !== node) {
@@ -2868,7 +2973,7 @@ function renderMessages(previous?: CompatSnapshot) {
         }
         const openingSelector = node.floor === 0 && messages.length === 1 && node.swipes.length > 1;
         if (oldNode === node && oldRow && oldRow.inRenderWindow === inRenderWindow && canRetry === oldRow.element.hasAttribute('data-can-retry') &&
-            (index !== 0 || (prior!.length === 1) === (messages.length === 1))) continue;
+            (node.floor !== 0 || (prior!.length === 1) === (messages.length === 1))) continue;
         const incomplete = !!node.extra?.tipsy_generation_incomplete || !!node.templatePending;
         const avatar = node.role === 'assistant' ? characterAvatar : node.role === 'user' ? userAvatar : undefined;
         const speakerName = node.role === 'user' ? snapshot.userName : node.role === 'assistant' ? storySpeakerName(node.speakerName, snapshot.character.name) : node.speakerName;
@@ -2994,7 +3099,6 @@ function renderMessages(previous?: CompatSnapshot) {
             old.rawSig = rawSig; old.identity = identity; old.incomplete = incomplete; old.avatar = avatar;
             continue;
         }
-        const nextSibling = samePrefix ? old?.element.nextSibling ?? null : null;
         if (old) { if (streamViews.has(old.element)) restoreAnchors.push(preserveReadingAnchor(old.element)); disposeRow(old.element); }
         const element = document.createElement('article'); element.className = `mes is-${node.role}`;
         element.dataset.messageId = node.id;
@@ -3030,14 +3134,26 @@ function renderMessages(previous?: CompatSnapshot) {
         element.append(body); syncRowMetrics(element, node);
         rowIds.set(element, node.id);
         rows.set(node.id, { element, body, rawSig, renderedSig, swipe: node.activeSwipeIndex, incomplete, identity, avatar, inRenderWindow, hydrated });
-        if (samePrefix) root.insertBefore(element, nextSibling);
         historyRowObserver.observe(element);
     }
     // Re-appending an existing iframe's ancestor reloads its document. Unchanged
     // snapshots must leave interactive messages and their author scripts mounted.
+    const desiredElements: Element[] = [];
+    if (visibleMessages.length > 0) {
+        desiredElements.push(rows.get(visibleMessages[0].id)!.element);
+        if (hiddenCount > 0) {
+            desiredElements.push(ensureHistoryGate(hiddenCount, visibleMessages[1]?.id));
+        } else {
+            historyGateEl?.remove();
+        }
+        for (let i = 1; i < visibleMessages.length; i++) {
+            desiredElements.push(rows.get(visibleMessages[i].id)!.element);
+        }
+    } else {
+        historyGateEl?.remove();
+    }
     let cursor = root.firstElementChild;
-    for (const node of samePrefix ? [] : messages) {
-        const element = rows.get(node.id)!.element;
+    for (const element of desiredElements) {
         if (element === cursor) cursor = cursor.nextElementSibling;
         else root.insertBefore(element, cursor);
     }
@@ -3130,13 +3246,7 @@ function reconcileMessageBody(
         } else if (inRenderWindow) {
             entry.element = mountAuthorBlock(block, node);
         } else {
-            const slot = document.createElement('button');
-            slot.type = 'button';
-            slot.className = 'compat-deferred-author';
-            slot.textContent = '互动界面（超出渲染深度，点击临时展开）';
-            const messageId = node.id;
-            const blockIndex = i;
-            slot.onclick = () => expandCollapsedAuthorBlock(slot, messageId, blockIndex);
+            const slot = createCollapsedAuthorButton(node.id, i);
             entry.element = slot;
             entry.isDeferred = true;
         }
@@ -3526,6 +3636,12 @@ window.addEventListener('message', event => {
             scheduleReadingPosition();
             return;
         }
+        if (typeof data.replyId === 'string') {
+            const targetNode = snapshotMessageById.get(data.replyId);
+            if (targetNode && !rows.has(targetNode.id) && ensureFloorInDomWindow(targetNode.floor)) {
+                renderMessages();
+            }
+        }
         const row = typeof data.replyId === 'string' ? rows.get(data.replyId) : undefined;
         if (row && !row.incomplete) {
             if (!row.hydrated) {
@@ -3562,7 +3678,7 @@ window.addEventListener('message', event => {
     if (data.kind === 'compat:view') {
         const wasVisible = showMessages;
         showMessages = data.visible === true;
-        if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); }
+        if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); historyGateEl?.remove(); expandedHistorySlots.length = 0; }
         else if (!wasVisible && initialized && !switchingSession && data.session === snapshot?.session) {
             prepareReadingBookmark(data.readingBookmark);
             renderMessages();

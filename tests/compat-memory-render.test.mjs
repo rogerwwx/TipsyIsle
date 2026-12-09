@@ -2,12 +2,17 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import {
+    CHAT_DOM_WINDOW_STEP,
     DEFAULT_HELPER_RENDER_DEPTH,
+    INITIAL_CHAT_DOM_WINDOW,
+    computeChatDomWindow,
     effectiveHelperRenderDepth,
     helperRenderDepth,
+    needsVueRuntime,
     preloadsMessageHtml,
 } from '../src/compatibility/render-settings.ts';
 import { createAvatarUrlCache, decodeImageDataUrl } from '../src/compatibility/avatar-cache.ts';
+import { slimCharactersForCompat, slimPersonasForCompat } from '../src/compatibility/session-resources.ts';
 
 test('render-settings defaults to latest 5 floors plus opening floor 0 and supports explicit depth overrides', () => {
     assert.equal(DEFAULT_HELPER_RENDER_DEPTH, 5);
@@ -82,6 +87,55 @@ test('avatar-cache deduplicates data:image URLs into one reusable Blob URL and r
     }
 });
 
+test('needsVueRuntime and computeChatDomWindow behave accurately', () => {
+    assert.equal(INITIAL_CHAT_DOM_WINDOW, 40);
+    assert.equal(CHAT_DOM_WINDOW_STEP, 40);
+
+    // Pure HTML/CSS/vanilla JS blocks skip loading full Vue browser build.
+    assert.equal(needsVueRuntime('<div class="card"><img src="https://example.com/a.jpg"><script>document.querySelector(".card").onclick=()=>{}</script></div>'), false);
+    // Vue blocks keep full Vue runtime.
+    assert.equal(needsVueRuntime('<div id="app" v-if="ready">{{ title }}</div><script>Vue.createApp({}).mount("#app")</script>'), true);
+    assert.equal(needsVueRuntime('<button @click="toggle">Toggle</button>'), true);
+    assert.equal(needsVueRuntime('<div :class="activeClass"></div>'), true);
+    assert.equal(needsVueRuntime('<script type="module">import { createApp } from "vue";</script>'), true);
+
+    // DOM window keeps floor 0 + latest tail floors.
+    assert.deepEqual(computeChatDomWindow(0, 40), { windowStart: 0, hiddenCount: 0 });
+    assert.deepEqual(computeChatDomWindow(1, 40), { windowStart: 1, hiddenCount: 0 });
+    assert.deepEqual(computeChatDomWindow(41, 40), { windowStart: 1, hiddenCount: 0 });
+    assert.deepEqual(computeChatDomWindow(481, 40), { windowStart: 441, hiddenCount: 440 });
+    assert.deepEqual(computeChatDomWindow(3000, 40), { windowStart: 2960, hiddenCount: 2959 });
+});
+
+test('slimCharactersForCompat and slimPersonasForCompat strip large inline Base64 from inactive entries only', () => {
+    const bigBase64 = `data:image/png;base64,${'A'.repeat(24000)}`;
+    const smallUrl = '/assets/small.png';
+    const chars = [
+        { id: 'c1', avatar: 'c1.png', name: 'Active', image: bigBase64, raw: {} },
+        { id: 'c2', avatar: 'c2.png', name: 'InactiveBig', image: bigBase64, raw: {} },
+        { id: 'c3', avatar: 'c3.png', name: 'InactiveUrl', image: smallUrl, raw: {} },
+    ];
+    const slimmedChars = slimCharactersForCompat(chars, 'c1');
+    assert.equal(slimmedChars[0].image, bigBase64);
+    assert.equal(slimmedChars[1].image, '');
+    assert.equal(slimmedChars[2].image, smallUrl);
+    // Memoized referential identity when inputs are unchanged.
+    assert.equal(slimCharactersForCompat(chars, 'c1'), slimmedChars);
+    // Switching active character preserves the new active card's image and strips the previous one.
+    const switchedChars = slimCharactersForCompat(chars, 'c2');
+    assert.equal(switchedChars[0].image, '');
+    assert.equal(switchedChars[1].image, bigBase64);
+
+    const personas = [
+        { avatar_id: 'p1', name: 'Me', description: '', image: bigBase64 },
+        { avatar_id: 'p2', name: 'Alt', description: '', image: bigBase64 },
+    ];
+    const slimmedPersonas = slimPersonasForCompat(personas, 'p1');
+    assert.equal(slimmedPersonas[0].image, bigBase64);
+    assert.equal(slimmedPersonas[1].image, '');
+    assert.equal(slimPersonasForCompat(personas, 'p1'), slimmedPersonas);
+});
+
 test('compat memory and render-depth invariants hold across host, runtime-client, and frame-entry', async () => {
     const [workspaceHost, runtimeClient, frameEntry, promptSrc, messageDisplaySrc] = await Promise.all([
         fs.readFile(new URL('../src/compatibility/workspace-host.ts', import.meta.url), 'utf8'),
@@ -96,16 +150,24 @@ test('compat memory and render-depth invariants hold across host, runtime-client
     assert.match(workspaceHost, /: \[false, routeCount, messageVariables, content\]/);
     assert.match(workspaceHost, /const formatted = shouldPreformat \? formatMessageForDisplay\(node\) : undefined/);
 
-    // 2. runtime-client separates variable sync from full message resend so runtime.sync does not clone all historical messages.
+    // 2. runtime-client separates variable sync from full message resend and slims inactive avatars.
     assert.match(runtimeClient, /function deltaSnapshot\(forceVariables = false, forceMessageSync = false\)/);
     assert.match(runtimeClient, /messages:\s*next\.messages\.filter\(message => forceMessageSync \|\| !previousMessages\.has\(message\)\)/);
+    assert.match(runtimeClient, /slimCharactersForCompat\(/);
+    assert.match(runtimeClient, /slimPersonasForCompat\(/);
 
-    // 3. frame-entry uses bidirectional hydration/dehydration, avatar Blob URL cache, strips srcdoc on dispose, and avoids retaining startup snapshot.
+    // 3. frame-entry uses bidirectional hydration/dehydration, DOM pagination window, conditional Vue, iframe LRU cap, avatar Blob URL cache, and avoids retaining startup snapshot.
     assert.doesNotMatch(frameEntry, /\bdeferredAuthorPages\b/);
     assert.doesNotMatch(frameEntry, /\bauthorPageObserver\b/);
     assert.match(frameEntry, /const historyRowObserver = new IntersectionObserver/);
     assert.match(frameEntry, /function dehydrateRow\(/);
     assert.match(frameEntry, /function hydrateRow\(/);
+    assert.match(frameEntry, /computeChatDomWindow\(/);
+    assert.match(frameEntry, /compat-history-gate/);
+    assert.match(frameEntry, /MAX_EXPANDED_HISTORY_BLOCKS/);
+    assert.match(frameEntry, /needsVueRuntime\(html\)/);
+    assert.match(frameEntry, /'popover' in HTMLElement\.prototype/);
+    assert.match(frameEntry, /const varsUnchanged =/);
     assert.match(frameEntry, /frame\.removeAttribute\('srcdoc'\)/);
     assert.match(frameEntry, /avatarUrls\.resolve\(/);
     assert.match(frameEntry, /initSnapshot = undefined;/);

@@ -1,7 +1,7 @@
 import { showNotification } from '../store/notification-store';
 import { compatibilityOrigin } from '../core/native-runtime';
 import { compatibilityDiagnosticStates, diagnosticLabel, diagnosticOperation, recordDiagnostic } from '../core/diagnostics';
-import { sessionResources, sessionSnapshot, type SessionResources } from './session-resources';
+import { sessionResources, sessionSnapshot, slimCharactersForCompat, slimPersonasForCompat, type SessionResources } from './session-resources';
 import type { CompatibilityHost, CompatibilityLoadReport, CompatibilityScriptButton, CompatSnapshot, CompatSnapshotDelta, RuntimeResult } from './contracts';
 import { templateAssetFields, type TemplateAssets } from './template-transport';
 import { compatibilityComposer } from './composer-bridge';
@@ -87,8 +87,8 @@ function deltaSnapshot(forceVariables = false, forceMessageSync = false): Compat
         ...(previous?.worldbookBindings === next.worldbookBindings ? {} : { worldbookBindings: next.worldbookBindings }),
         ...(previous?.worldinfoSettings === next.worldinfoSettings ? {} : { worldinfoSettings: next.worldinfoSettings }),
         ...(previous?.regexCatalog === next.regexCatalog ? {} : { regexCatalog: next.regexCatalog }),
-        ...(previous?.assetCatalog === next.assetCatalog ? {} : { assetCatalog: {
-            ...(previous?.assetCatalog.characters === next.assetCatalog.characters ? {} : { characters: next.assetCatalog.characters }),
+        ...(previous?.assetCatalog === next.assetCatalog && previous?.character.id === next.character.id ? {} : { assetCatalog: {
+            ...(previous?.assetCatalog.characters === next.assetCatalog.characters && previous?.character.id === next.character.id ? {} : { characters: slimCharactersForCompat(next.assetCatalog.characters, next.character.id) }),
             ...(previous?.assetCatalog.presets === next.assetCatalog.presets ? {} : { presets: next.assetCatalog.presets }),
             ...(previous?.assetCatalog.inUsePreset === next.assetCatalog.inUsePreset ? {} : { inUsePreset: next.assetCatalog.inUsePreset }),
             loadedPresetName: next.assetCatalog.loadedPresetName,
@@ -96,7 +96,7 @@ function deltaSnapshot(forceVariables = false, forceMessageSync = false): Compat
         ...(previous?.scriptTrees === next.scriptTrees ? {} : { scriptTrees: next.scriptTrees }),
         activePersonaId: next.activePersonaId,
         proxyPresets: next.proxyPresets,
-        ...(previous?.personas === next.personas ? {} : { personas: next.personas }),
+        ...(previous?.personas === next.personas && previous?.activePersonaId === next.activePersonaId ? {} : { personas: slimPersonasForCompat(next.personas, next.activePersonaId) }),
         ...(previous?.worldbooks === next.worldbooks ? {} : { worldbooks: next.worldbooks }) };
 }
 
