@@ -69,8 +69,9 @@ export async function exportChronicle(
     }
 
     signal.throwIfAborted();
-    await saveExport(
+    const saved=await saveExport(
         new Blob(parts, { type: 'text/html;charset=utf-8' }),
         `${data.title.replace(/[\\/:*?"<>|]/g, '_')}.html`,
     );
+    if(saved===false)throw new Error('已取消导出');
 }

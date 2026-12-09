@@ -22,6 +22,8 @@ import { canDeleteFilm, dispatchMediaAction, projectMedia, type MediaProjection 
 import { clearSandboxMountedMedia, setSandboxMountedMedia } from '../plugins/native/sandbox-media-bridge';
 import type { SandboxMediaPayload } from './sandbox-media-shim';
 import { FilmLightbox } from '../plugins/native/ReplyMediaSlot';
+import { FilmActionSheet } from '../plugins/native/FilmActionSheet';
+import { LUMINA_PLUGIN_ID } from '../plugins/native/lumina-profile';
 import type { ChatMessageNode, SandboxRpcRequest, SandboxRpcResponse, VariableScopeLevel } from '../types';
 
 export interface SandboxFrameProps {
@@ -69,8 +71,10 @@ export function SandboxFrame({
     const pluginCatalog = nativePluginStore.useStore((state) => state.catalog);
     const mediaSlotsRef = useRef<MediaProjection[]>([]);
     const [lightboxKey,setLightboxKey]=useState('');
+    const [toolsKey,setToolsKey]=useState('');
     const slots=useMemo(()=>messageNode ? projectMedia(messageNode) : [],[messageNode,latentItems,pluginCatalog]);
     const lightbox=slots.find(slot=>slot.key===lightboxKey);
+    const tools=slots.find(slot=>slot.key===toolsKey);
     const mediaBlobCacheRef = useRef<Map<string, { blob: Blob; name: string }>>(new Map());
     const presentationVars = () => {
         const tokens = readingThemeTokens();
@@ -174,12 +178,13 @@ export function SandboxFrame({
                     status: item.status,
                     label: item.label,
                     aspectRatio: item.aspectRatio,
-                    palette: item.palette,
+                    palette: slot.plugin.manifest.id===LUMINA_PLUGIN_ID?['#14161B','#0C0D10']:item.palette,
                     presentation: item.presentation,
                     anchor: item.anchor,
                     takeIndex,
                     takeCount: takes.length,
                     canStage: slot.plugin.grants.includes('ui.stage'),
+                    studioSheet:slot.plugin.manifest.id===LUMINA_PLUGIN_ID,
                     canDelete: canDeleteFilm(slot.plugin, item),
                     mediaId,
                     blob,
@@ -308,7 +313,7 @@ export function SandboxFrame({
                         const action = String(data.params?.action ?? '');
                         const slot = mediaSlotsRef.current.find((item) => item.key === key);
                         if (!slot) throw new Error('插图槽位已更新，请重试');
-                        if (action === 'lightbox') {
+                        if(action==='tools') {if(!slot.waiting && slot.plugin.manifest.id===LUMINA_PLUGIN_ID)setToolsKey(key);}else if (action === 'lightbox') {
                             if (!slot.waiting && slot.item.status==='ready') setLightboxKey(key);
                         } else if (action === 'save') {
                             const takes = slot.item.takes ?? [];
@@ -364,6 +369,7 @@ export function SandboxFrame({
 
     return (
         <div className="ttm-sandbox-container" data-block-type={blockType} style={{ position: 'relative' }}>
+                {tools && <FilmActionSheet slot={tools} onZoom={()=>setLightboxKey(tools.key)} onClose={()=>setToolsKey('')}/>}
                 {lightbox && <FilmLightbox key={lightbox.key} slot={lightbox} group={lightbox.sceneGroup?slots.filter(slot=>slot.sceneGroup===lightbox.sceneGroup):undefined} onClose={()=>setLightboxKey('')} />}
                 {loading && <StreamingMessage preview={{ source: '', status: '', phase: 'layout', document: false, scope: frameId,
                     parts: [{ id: 'author-load', type: 'waiting', content: '', complete: true, key: componentTargets?.[0]?.key, label: '互动内容' }] }} />}

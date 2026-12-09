@@ -3,6 +3,9 @@ import { compatibilityOrigin, platformFetch } from '../core/native-runtime';
 import { excludeRequestFields } from '../core/request-fields';
 import { getSchemaValues } from '../registry/schema-registry';
 import { requestComfy } from './comfy-http';
+import { effectiveContextLimit, guardCounter, guardMessages } from '../pipeline/context-budget';
+import { prepareTokenCounter } from '../pipeline/token-counter';
+import { DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
 
 const active = new Map<string, { controller: AbortController; reader?: ReadableStreamDefaultReader<Uint8Array> }>();
 const parse = (value: any) => typeof value === 'string' ? JSON.parse(value || '{}') : value ?? {};
@@ -44,6 +47,10 @@ export async function openTavernCompletion(id: string, path: string, body: Recor
         const headers = { 'Content-Type': 'application/json' };
         const nativeHeaders = { ...headers, ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}), ...includeHeaders };
         const signal = controller.signal;
+        if (!status && useCurrent) {
+            const count = guardCounter(actualModel, 'auto', await prepareTokenCounter(actualModel));
+            guardMessages(messages, { limit: effectiveContextLimit(settings), response: Number(settings['sampler.max_tokens'] ?? DEFAULT_RESPONSE_TOKENS) }, count, parameters);
+        }
         let response: Response;
         if (status) {
             response = gateway ? await fetch('/api/tipsy-isle/llm/models', { method: 'POST', headers, signal,

@@ -39,7 +39,7 @@ export function filmGeometry(row:(id:string)=>HTMLElement|undefined, publish:(re
     window.addEventListener('scroll',schedule,{passive:true});window.addEventListener('resize',schedule);
 
     const slotCss = (spec: FilmSpace) => spec.folded
-        ? 'display:block;width:100%;height:0;min-height:0;margin:0;padding:0;border:0;position:relative;'
+        ? 'display:block;clear:both;width:100%;max-width:100%;min-height:32px;margin:8px 0;padding:0;border:0;box-sizing:border-box;'
         : 'display:block;width:100%;max-width:100%;min-height:0;margin:.75em 0;padding:0;border:0;background:transparent;text-indent:0;box-sizing:border-box;aspect-ratio:' + spec.ratio.replace(':', ' / ');
 
     const watchChildDoc = (doc: Document) => {

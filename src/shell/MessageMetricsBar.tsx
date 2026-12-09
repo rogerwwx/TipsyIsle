@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from 'react';
-import { formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
+import { cacheHitRate, metricDetails, outputLabel, formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
 import type { ChatMessageNode } from '../types';
 
 function LiveDuration({ startedAt }: { startedAt: number }) {
@@ -45,11 +45,12 @@ export const MessageMetricsBar = memo(function MessageMetricsBar({ node }: { nod
 
     const isUser = node.role === 'user';
     const tokenRaw = isUser ? metrics.promptTokens : metrics.outputTokens;
-    const tokenText = formatApproxTokens(tokenRaw);
+    const tokenText = isUser ? formatApproxTokens(tokenRaw) : outputLabel(metrics);
+    const rate=cacheHitRate(metrics);
     const hasLiveDuration = metrics.isLive && metrics.startedAt !== undefined;
     const durationText = hasLiveDuration ? undefined : formatReplyDuration(metrics.durationMs, false);
 
-    if (!tokenText && !durationText && !hasLiveDuration) return null;
+    if (!tokenText && !durationText && !hasLiveDuration && rate===undefined) return null;
 
     const titleParts: string[] = [];
     if (durationText) titleParts.push(`回复耗时 ${durationText}`);
@@ -57,12 +58,12 @@ export const MessageMetricsBar = memo(function MessageMetricsBar({ node }: { nod
     if (tokenRaw && tokenRaw > 0) {
         titleParts.push(isUser
             ? `本轮向模型共发送约 ${tokenRaw.toLocaleString()} tokens`
-            : `本楼模型输出${metrics.estimatedFallback ? '约 ' : ' '}${tokenRaw.toLocaleString()} tokens`);
+            : `本楼模型输出${metrics.isEstimated===false ? ' ' : '约 '}${tokenRaw.toLocaleString()} tokens`);
     }
 
-    return (
-        <div className={`ttm-msg-metrics ${isUser ? 'is-user' : 'is-assistant'} ${hasLiveDuration ? 'is-live' : ''}`} title={titleParts.join(' · ')}>
-            <span className="ttm-msg-metrics-pill">
+    const Pill=isUser?'span':'summary';
+    const pill=(
+            <Pill className="ttm-msg-metrics-pill" title={isUser?titleParts.join(' · '):'查看本次请求统计'}>
                 {(hasLiveDuration || durationText) && (
                     <span className="ttm-msg-metric-item">
                         {hasLiveDuration ? <span className="ttm-msg-metric-live-dot" aria-hidden="true" /> : <MetricClockIcon />}
@@ -76,7 +77,8 @@ export const MessageMetricsBar = memo(function MessageMetricsBar({ node }: { nod
                         <span>{isUser ? `发送 ${tokenText} tok` : `输出 ${tokenText} tok`}</span>
                     </span>
                 )}
-            </span>
-        </div>
+                {rate !== undefined && <><span className="ttm-msg-metric-sep" aria-hidden="true"/><span className="ttm-cache-rate" data-high={rate >= 70} aria-label={`缓存命中 ${rate}%`}>⚡︎ {rate}%</span></>}
+            </Pill>
     );
+    return <div className={`ttm-msg-metrics ${isUser?'is-user':'is-assistant'} ${hasLiveDuration?'is-live':''}`}>{isUser?pill:<details key={node.activeSwipeIndex}>{pill}<dl className="ttm-metric-details">{metricDetails(metrics).map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></details>}</div>;
 });

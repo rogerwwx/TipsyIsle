@@ -4,7 +4,7 @@ import { detectRuntimeFlavor } from '../../core/platform-bridge';
 import { fromBase64, readLimited, toBase64 } from './bytes';
 import { httpEndpoint, type Connection } from './connections';
 import { PluginApiError } from './errors';
-import { composition, describeReference, dimensions, imageProtocol, isNovelAiV5, novelImage, novelRequest, safeAvoidClause, supportsGroupReferences, workflow, type ImagePromptReceipt } from './image-protocol';
+import { adaptComfyGraphWithoutCharRef, composition, describeReference, dimensions, imageProtocol, isNovelAiV5, novelImage, novelRequest, safeAvoidClause, supportsGroupReferences, usesNovelAiV5PreciseStyle, workflow, type ImagePromptReceipt } from './image-protocol';
 import { mediaLimit } from './media';
 import { resolveReference } from './media-ref';
 
@@ -16,6 +16,17 @@ const novelV5PortraitReferenceSizes: [number, number][] = [
     [576, 1792], [576, 1728], [576, 1664], [640, 1600], [640, 1536], [704, 1472], [704, 1408],
     [768, 1344], [768, 1280], [832, 1216], [896, 1152], [960, 1088], [1024, 1024],
 ];
+
+export type BackgroundImagePlan = {
+    url: string; headers: Record<string,string>; body: string | FormData;
+    output: 'openai' | 'gemini' | 'webui' | 'zip' | 'binary';
+    poll?: { kind:'moss' | 'comfy'; root: string; intervalMs: number; attempts: number };
+    uploads?: { file: FormData; node: string; input: string }[];
+    approvedOrigin: string;
+    seed?: number;
+    receipt: ImagePromptReceipt;
+    preservePng: boolean;
+};
 
 function novelV5ReferenceSize(width: number, height: number): [number, number] {
     const ratio = Math.log(Math.min(width, height) / Math.max(width, height));
@@ -34,7 +45,7 @@ async function normalizeReferenceBlob(blob: Blob, protocol: string, role: string
         return blob;
     }
     try {
-        if (protocol === 'novelai' && role === 'character') {
+        if (protocol === 'novelai' && (role === 'character' || novelV5 && role === 'style')) {
             if (novelV5) {
                 const [width, height] = novelV5ReferenceSize(bitmap.width, bitmap.height);
                 if (width === bitmap.width && height === bitmap.height) return blob;
@@ -82,13 +93,17 @@ async function normalizeReferenceBlob(blob: Blob, protocol: string, role: string
     }
 }
 
+type ImageResult = {blob: Blob; seed?: number; promptReceipt: ImagePromptReceipt};
+export function generateImage(connection:Connection,data:ImageModelRequest,owner:string,permissions:Permission[],signal:AbortSignal):Promise<ImageResult>;
+export function generateImage(connection:Connection,data:ImageModelRequest,owner:string,permissions:Permission[],signal:AbortSignal,prepare:true):Promise<BackgroundImagePlan>;
 export async function generateImage(
     connection: Connection,
     data: ImageModelRequest,
     owner: string,
     permissions: Permission[],
     signal: AbortSignal,
-) {
+    prepare = false,
+): Promise<ImageResult | BackgroundImagePlan> {
     const base = httpEndpoint(connection.baseUrl);
     const protocol = imageProtocol(connection.providerKind ?? 'openai', connection.model, base.hostname);
     const gateway = (await detectRuntimeFlavor()) === 'local-gateway';
@@ -97,9 +112,10 @@ export async function generateImage(
         .replace(/\/$/, '');
 
     const novelV5 = protocol === 'novelai' && isNovelAiV5(connection.model);
-    const references = (data.references ?? []).filter((item) => !novelV5 || item.role === 'character');
+    const preciseStyle = novelV5 && usesNovelAiV5PreciseStyle(connection.model);
+    const references = (data.references ?? []).filter((item) => !novelV5 || item.role === 'character' || preciseStyle && item.role === 'style');
     for (const actor of data.actors ?? []) {
-        if (actor.reference && !references.some((item) => JSON.stringify(item.image) === JSON.stringify(actor.reference))) {
+        if (actor.reference && !references.some((item) => (!preciseStyle || item.role === 'character') && JSON.stringify(item.image) === JSON.stringify(actor.reference))) {
             references.push({ image: actor.reference, role: 'character', subject: actor.name });
         }
     }
@@ -107,7 +123,7 @@ export async function generateImage(
     if (references.some(reference => reference.members) && (!connection.supportsComboRef || !connection.maxRefImages || references.length > connection.maxRefImages || !supportsGroupReferences(protocol))) {
         throw new PluginApiError('INVALID_ARGUMENT', '此图片连接未启用组合参考图，或参考图数量超过上限');
     }
-    const refs: (Omit<NonNullable<ImageModelRequest['references']>[number], 'image'|'weight'> & { blob: Blob; weight: number })[] = [];
+    const refs: (NonNullable<ImageModelRequest['references']>[number] & { blob: Blob; weight: number })[] = [];
     if (protocol !== 'moss') {
         let total = 0;
         for (const ref of references) {
@@ -115,7 +131,7 @@ export async function generateImage(
                 const rawBlob = await resolveReference(owner, ref.image, permissions, signal);
                 const blob = await normalizeReferenceBlob(rawBlob, protocol, ref.role, novelV5, !!ref.members);
                 if ((total += blob.size) > mediaLimit) throw new Error('参考图合计超过 20 MiB');
-                refs.push({ blob, role: ref.role, subject: ref.subject, members: ref.members, weight: ref.weight ?? 0.8 });
+                refs.push({ blob,image:ref.image, role: ref.role, subject: ref.subject, members: ref.members, weight: ref.weight ?? (preciseStyle ? 0.9 : 0.8) });
             } catch (error) {
                 if (data.singleSubmission || signal.aborted || error instanceof PluginApiError) throw error;
                 if (error instanceof Error && error.message === '参考图合计超过 20 MiB') throw error;
@@ -166,7 +182,7 @@ export async function generateImage(
             ...(isNativeRuntime() && { maxRedirections: 0 }),
             headers,
             body: body === undefined ? undefined : multipart ? body : JSON.stringify(body),
-        });
+        }, false, true);
     };
 
     const readErrorDetail = async (response: Response): Promise<string> => {
@@ -250,7 +266,7 @@ export async function generateImage(
             redirect: 'error',
             credentials: 'omit',
             ...(isNativeRuntime() && { maxRedirections: 0 }),
-        });
+        }, false, true);
         if (!response.ok) throw new Error('读取结果失败');
         return readLimited(response, mediaLimit, signal);
     };
@@ -260,14 +276,27 @@ export async function generateImage(
     const avoid = safeAvoidClause(data.negativePrompt);
     const naturalPrompt = avoid ? `${prompt}\nAvoid: ${avoid}` : prompt;
     const size = dimensions(data);
+    let submittedRefs=refs;
     const receipt = (positive?: string, negative?: string, extra: ImagePromptReceipt['sections'] = []): ImagePromptReceipt => ({
         model: connection.model,
+        references:[...submittedRefs.map(ref=>({image:ref.image,label:ref.members?.length?`${ref.members.map(member=>member.name).join(' + ')} · 组合图`:ref.role==='character'?`${ref.subject || '角色'} · 单人图`:ref.role==='style'?'画风参考':'构图参考'})),...(data.actors??[]).flatMap(actor=>actor.name && !submittedRefs.some(ref=>ref.subject===actor.name || ref.members?.some(member=>member.name===actor.name) || actor.reference && JSON.stringify(actor.reference)===JSON.stringify(ref.image))?[{label:`${actor.name} · 仅文字`}]:[])],
         sections: [...(positive ? [{ label: '正向提示词', text: positive }] : []), ...(negative ? [{ label: '负向提示词', text: negative }] : []), ...extra],
+    });
+    const plan = (path:string, body:unknown, output:BackgroundImagePlan['output'], promptReceipt:ImagePromptReceipt, fixedSeed?:number, poll?:BackgroundImagePlan['poll'], uploads?:BackgroundImagePlan['uploads']):BackgroundImagePlan => ({
+        url:`${root}/${path}`, approvedOrigin:base.origin,
+        headers:{...(body instanceof FormData ? {} : {'content-type':'application/json'}), ...(connection.apiKey && (protocol==='gemini' ? {'x-goog-api-key':connection.apiKey} : {authorization:`Bearer ${connection.apiKey}`}))},
+        body:body instanceof FormData ? body : JSON.stringify(body), output, poll, uploads, seed:fixedSeed, receipt:promptReceipt, preservePng:!!connection.preservePng,
     });
 
     if (protocol === 'novelai') {
         const encodedRefs = await encoded();
         let body = novelRequest(connection.model, data, encodedRefs, seed);
+        const novelReceipt = () => receipt(body.input, body.parameters.negative_prompt, body.parameters.v4_prompt?.caption.char_captions.flatMap((actor, index) => {
+            const name = data.actors?.[index]?.name || `角色 ${index + 1}`;
+            const negative = body.parameters.v4_negative_prompt?.caption.char_captions[index]?.char_caption;
+            return [{ label: `${name} · 正向`, text: actor.char_caption }, ...(negative ? [{ label: `${name} · 负向`, text: negative }] : [])];
+        }));
+        if (prepare) return plan('ai/generate-image',body,'zip',novelReceipt(),seed);
         let response: Response;
         if (encodedRefs.length) {
             response = await sendRequest('ai/generate-image', body);
@@ -275,6 +304,7 @@ export async function generateImage(
                 await response.body?.cancel();
                 if (!data.singleSubmission && [400, 402, 403].includes(response.status)) {
                     body = novelRequest(connection.model, data, [], seed);
+                    submittedRefs=[];
                     response = await request('ai/generate-image', body);
                 } else {
                     throw new Error(`生图服务返回 ${response.status}`);
@@ -283,14 +313,9 @@ export async function generateImage(
         } else {
             response = await request('ai/generate-image', body);
         }
-        const actorSections = body.parameters.v4_prompt?.caption.char_captions.flatMap((actor, index) => {
-            const name = data.actors?.[index]?.name || `角色 ${index + 1}`;
-            const negative = body.parameters.v4_negative_prompt?.caption.char_captions[index]?.char_caption;
-            return [{ label: `${name} · 正向`, text: actor.char_caption }, ...(negative ? [{ label: `${name} · 负向`, text: negative }] : [])];
-        });
         return {
             seed,
-            promptReceipt: receipt(body.input, body.parameters.negative_prompt, actorSections),
+            promptReceipt: novelReceipt(),
             blob: novelImage(
                 new Uint8Array(
                     await (
@@ -310,24 +335,25 @@ export async function generateImage(
             );
         }
         parts.push({ text: naturalPrompt });
-        const result = await json(
-            `models/${encodeURIComponent(connection.model.replace(/^models\//, ''))}:generateContent`,
-            {
+        const path = `models/${encodeURIComponent(connection.model.replace(/^models\//, ''))}:generateContent`;
+        const body = {
                 contents: [{ role: 'user', parts }],
                 generationConfig: {
                     responseModalities: ['IMAGE'],
                     ...(data.aspectRatio && { imageConfig: { aspectRatio: data.aspectRatio } }),
                 },
-            },
-        );
+        };
+        const promptReceipt = receipt(naturalPrompt, undefined, parts.flatMap((part, index) =>
+            'text' in part && index < parts.length - 1 ? [{ label: `参考图 ${index / 2 + 1} · 说明`, text: part.text }] : []));
+        if (prepare) return plan(path,body,'gemini',promptReceipt);
+        const result = await json(path,body);
         const image = result.candidates?.[0]?.content?.parts?.find((part: { inlineData?: unknown }) => part.inlineData)?.inlineData;
-        return { blob: fromImage(image?.data, image?.mimeType), promptReceipt: receipt(naturalPrompt, undefined, parts.flatMap((part, index) =>
-            'text' in part && index < parts.length - 1 ? [{ label: `参考图 ${index / 2 + 1} · 说明`, text: part.text }] : [])) };
+        return { blob: fromImage(image?.data, image?.mimeType), promptReceipt };
     }
 
     if (protocol === 'webui') {
         const images = (await encoded()).map((item) => item.data);
-        const result = await json('sdapi/v1/txt2img', {
+        const body = {
             prompt,
             negative_prompt: data.negativePrompt ?? '',
             seed,
@@ -339,7 +365,9 @@ export async function generateImage(
                     controlnet: { args: images.map((image) => ({ enabled: true, module: 'reference_only', image })) },
                 },
             }),
-        });
+        };
+        if (prepare) return plan('sdapi/v1/txt2img',body,'webui',receipt(prompt,data.negativePrompt),seed);
+        const result = await json('sdapi/v1/txt2img',body);
         return { blob: fromImage(result.images?.[0]), seed: JSON.parse(result.info ?? '{}').seed ?? seed, promptReceipt: receipt(prompt, data.negativePrompt) };
     }
 
@@ -348,17 +376,28 @@ export async function generateImage(
         const { graph, slots } = workflow(connection.workflowText ?? '');
         Object.assign(slots, connection.slotOverrides);
         const values: Record<string, unknown> = { prompt, negativePrompt: data.negativePrompt ?? '', seed, ...size };
+        const uploads=new Map<string,typeof refs[number]>();
+        const preparations=new Map<string, {file:FormData;node:string;input:string}>();
         for (const item of refs) {
             const slot = item.role === 'style' ? 'styleRef' : 'charRef';
-            if (!slots[slot]) continue;
+            if (!slots[slot] || Object.hasOwn(values, slot)) continue;
             const form = new FormData();
             form.append('image', item.blob, `tipsy-${crypto.randomUUID()}.${item.blob.type.split('/')[1]}`);
+            if (prepare) {
+                const [node,input]=slots[slot];
+                const token=`tipsy-${crypto.randomUUID()}`;
+                values[slot]=token; uploads.set(token,item);
+                preparations.set(slot,{file:form,node,input});
+                continue;
+            }
             const uploaded = await json('upload/image', form);
             values[slot] = uploaded.name;
+            uploads.set(uploaded.name,item);
         }
         for (const [slot, [node, input]] of Object.entries(slots)) {
             if (Object.hasOwn(values, slot)) graph[node].inputs[input] = values[slot] as string | number;
         }
+        if (!Object.hasOwn(values, 'charRef')) adaptComfyGraphWithoutCharRef(graph, slots);
         for (const [key, value] of Object.entries(data.workflow?.params ?? {})) {
             if (!['seed', 'width', 'height'].includes(key) || !slots[key] || typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > (key === 'seed' ? 0xffffffff : 4096)) {
                 throw new Error('无效工作流参数');
@@ -366,6 +405,13 @@ export async function generateImage(
             const [node, input] = slots[key];
             graph[node].inputs[input] = value;
         }
+        submittedRefs=[...new Set(['charRef','styleRef'].flatMap(slot=>{const edge=slots[slot],ref=edge && uploads.get(String(graph[edge[0]].inputs[edge[1]]));return ref?[ref]:[];}))];
+        const workflowReceipt = () => receipt(undefined, undefined, (['prompt', 'negativePrompt'] as const).flatMap(slot => {
+            const edge = slots[slot];
+            const text = edge && graph[edge[0]].inputs[edge[1]];
+            return typeof text === 'string' && text ? [{label:slot === 'prompt' ? '工作流注入 · 正向' : '工作流注入 · 负向',text}] : [];
+        }));
+        if (prepare) return plan('prompt',{prompt:graph,client_id:crypto.randomUUID()},'binary',workflowReceipt(),seed,{kind:'comfy',root,intervalMs:800,attempts:360},[...preparations.values()]);
         const result = await json('prompt', { prompt: graph, client_id: crypto.randomUUID() });
         if (!/^[\w-]{1,100}$/.test(result.prompt_id ?? '')) throw new Error('无效的工作流队列号');
         for (;;) {
@@ -377,11 +423,7 @@ export async function generateImage(
             if (image) {
                 return {
                     seed,
-                    promptReceipt: receipt(undefined, undefined, (['prompt', 'negativePrompt'] as const).flatMap(slot => {
-                        const edge = slots[slot];
-                        const text = edge && graph[edge[0]].inputs[edge[1]];
-                        return typeof text === 'string' && text ? [{label:slot === 'prompt' ? '工作流注入 · 正向' : '工作流注入 · 负向',text}] : [];
-                    })),
+                    promptReceipt: workflowReceipt(),
                     blob: await readLimited(
                         await request('view?' + new URLSearchParams({ filename: image.filename, subfolder: image.subfolder, type: image.type })),
                         mediaLimit,
@@ -403,6 +445,7 @@ export async function generateImage(
             ...(data.negativePrompt && { negative_prompt: data.negativePrompt }),
             seed,
         };
+        if (prepare) return plan('images/generations',body,'openai',receipt(body.prompt,body.negative_prompt),seed,{kind:'moss',root,intervalMs:1000,attempts:180});
         let result = await json('images/generations', body);
         if (typeof result.task_id === 'string' && !result.data?.length && !result.images?.length && !result.output?.images?.length) {
             if (!/^[\w-]{1,120}$/.test(result.task_id)) throw new Error('无效的 MOSS 任务号');
@@ -434,7 +477,7 @@ export async function generateImage(
 
     const body = {
         model: connection.model,
-        prompt: refs.some(item => item.members) ? `${refs.map(describeReference).join('\n')}\n${naturalPrompt}` : naturalPrompt,
+        prompt: refs.length ? `${refs.map(describeReference).join('\n')}\n${naturalPrompt}` : naturalPrompt,
         ...(data.size || data.aspectRatio ? { size: data.size ?? `${size.width}x${size.height}` } : {}),
     };
     type OpenAiImagePayload = {
@@ -446,6 +489,7 @@ export async function generateImage(
         const form = new FormData();
         for (const [key, value] of Object.entries(body)) form.append(key, value);
         for (const ref of refs) form.append('image[]', ref.blob, `reference.${ref.blob.type.split('/')[1]}`);
+        if (prepare) return plan('images/edits',form,'openai',receipt(body.prompt));
         const editRes = await sendRequest('images/edits', form);
         if (editRes.ok) {
             const parsed = JSON.parse(await (await readLimited(editRes, mediaLimit * 2, signal)).text()) as OpenAiImagePayload;
@@ -454,6 +498,8 @@ export async function generateImage(
                 result = parsed;
             } else {
                 if (data.singleSubmission) throw new Error('图片回执未知，不自动再次提交');
+                submittedRefs=[];
+                body.prompt = naturalPrompt;
                 result = await json('images/generations', body);
             }
         } else {
@@ -462,9 +508,12 @@ export async function generateImage(
                 throw new Error(detail ? `生图服务返回 ${editRes.status}（${detail}）` : `生图服务返回 ${editRes.status}`);
             }
             await editRes.body?.cancel();
+            submittedRefs=[];
+            body.prompt = naturalPrompt;
             result = await json('images/generations', body);
         }
     } else {
+        if (prepare) return plan('images/generations',body,'openai',receipt(body.prompt));
         result = await json('images/generations', body);
     }
 

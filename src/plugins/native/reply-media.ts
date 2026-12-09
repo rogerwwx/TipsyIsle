@@ -87,11 +87,13 @@ function applyLuminaPlanSlots(slots: MediaProjection[], node: ChatMessageNode, p
     slots.sort((left,right) => order(left)-order(right));
 }
 
-export function projectMedia(node: ChatMessageNode): MediaProjection[] {
+export function projectMedia(node: ChatMessageNode):MediaProjection[]{return projectFloorMedia(node);}
+export function projectFloorMedia(node: ChatMessageNode, archiveOwner?:string): MediaProjection[] {
     const ref = messageRef(node);
     const buckets = node.nativePluginReplies?.[ref.swipeId];
     return activePlugins().flatMap<MediaProjection>((plugin) => {
         const bucket = buckets?.[plugin.manifest.id];
+        if(archiveOwner && archiveOwner!==plugin.manifest.id)return [];
         if (!plugin.grants.includes('media.manage') || !plugin.grants.includes('ui.surface')) return [];
         const pendingItems = latentFilm.getState().items.filter(
             (old) =>
@@ -106,7 +108,8 @@ export function projectMedia(node: ChatMessageNode): MediaProjection[] {
             : undefined;
         const settledItems: MediaProjection[] = [];
         if (ownerMatches && Array.isArray(bucket.values.replyMedia)) {
-            for (const rawEntry of bucket.values.replyMedia.slice(0, 8)) {
+            const visibleLimit=archiveOwner?128:plugin.manifest.replyAttachment?64:8;
+            for (const rawEntry of bucket.values.replyMedia.slice(0,visibleLimit)) {
                 const parsed = replyMediaItemSchema.safeParse(sanitizeRawMediaItem(rawEntry));
                 if (!parsed.success) continue;
                 const item = imageMenuItem(parsed.data, plugin, node);
@@ -166,7 +169,7 @@ export async function dispatchMediaAction(slot: MediaProjection, action: MediaAc
     const view = liveStory();
     const target = messageRef(slot.node);
     const current = view.path.find((node) => node.id === target.messageId);
-    if (!current || !projectMedia(current).some((item) => item.key === slot.key) || messageRef(current).revision !== target.revision) {
+    if (!current || !projectFloorMedia(current,slot.plugin.manifest.id).some((item) => item.key === slot.key) || messageRef(current).revision !== target.revision) {
         throw new Error('插图所属回复已改变');
     }
     if (action === 'delete') {

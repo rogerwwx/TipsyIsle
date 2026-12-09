@@ -1,9 +1,13 @@
 import type { ChatMessageNode } from '../types';
 import { estimateTokenCount } from './token-counter';
+import type { CompletionUsage } from '../core/platform-bridge';
 
 export interface MessageTurnMetrics {
     promptTokens?: number;
     outputTokens?: number;
+    cachedTokens?: number;
+    cacheWriteTokens?: number;
+    isEstimated?: boolean;
     durationMs?: number;
     startedAt?: number;
 }
@@ -14,6 +18,27 @@ export interface ResolvedMessageMetrics extends MessageTurnMetrics {
 }
 
 const fallbackCache = new WeakMap<ChatMessageNode, { swipe: number; content: string; reasoning: string; tokens: number }>();
+
+export function completionMetrics(usage: CompletionUsage | undefined, estimate: number, singleCandidate: boolean): MessageTurnMetrics {
+    const measured = singleCandidate ? usage?.outputTokens : undefined;
+    return {...usage, outputTokens:measured ?? estimate, isEstimated:measured === undefined};
+}
+export function cacheHitRate(metrics?: CompletionUsage) {
+    return metrics?.cachedTokens !== undefined && metrics.promptTokens !== undefined && metrics.promptTokens > 0 ? Math.round(metrics.cachedTokens / metrics.promptTokens * 100) : undefined;
+}
+export function outputLabel(metrics: MessageTurnMetrics) {
+    const value = metrics.outputTokens;
+    if (value === undefined) return undefined;
+    if (metrics.isEstimated !== false) return value > 0 && value < 100 ? `~${Math.round(value)}` : formatApproxTokens(value);
+    return value < 1000 ? String(value) : `${Number((value / 1000).toFixed(1))}k`;
+}
+export function metricDetails(metrics:ResolvedMessageMetrics) {
+    const rate=cacheHitRate(metrics);
+    return [['耗时',metrics.isLive?'计时中':formatReplyDuration(metrics.durationMs)??'未记录'],['总输入 Token',metrics.promptTokens?.toLocaleString()??'未返回'],
+        ['缓存命中 Token',metrics.cachedTokens===undefined?'未返回':metrics.cachedTokens.toLocaleString()+(rate===undefined?'':` (${rate}%)`)],
+        ...(metrics.cacheWriteTokens===undefined?[]:[['缓存写入 / 未命中 Token',metrics.cacheWriteTokens.toLocaleString()]]),
+        [`输出 Token（${metrics.isEstimated===false?'实测':'估算'}）`,metrics.outputTokens?.toLocaleString()??'未记录']];
+}
 
 /** O(n) single-pass token estimator used during streaming to accumulate chunk deltas without scanning full text. */
 export function estimateTokenDelta(text: string): number {
@@ -69,6 +94,9 @@ export function readSwipeMetrics(node: ChatMessageNode, swipe = node.activeSwipe
     const metrics: MessageTurnMetrics = {
         ...(swipeMetricNumber(raw.promptTokens) !== undefined ? { promptTokens: raw.promptTokens } : {}),
         ...(swipeMetricNumber(raw.outputTokens) !== undefined ? { outputTokens: raw.outputTokens } : {}),
+        ...(swipeMetricNumber(raw.cachedTokens) !== undefined ? {cachedTokens:raw.cachedTokens} : {}),
+        ...(swipeMetricNumber(raw.cacheWriteTokens) !== undefined ? {cacheWriteTokens:raw.cacheWriteTokens} : {}),
+        ...(typeof raw.isEstimated==='boolean' ? {isEstimated:raw.isEstimated} : {}),
         ...(swipeMetricNumber(raw.durationMs) !== undefined ? { durationMs: raw.durationMs } : {}),
         ...(swipeMetricNumber(raw.startedAt) !== undefined ? { startedAt: raw.startedAt } : {}),
     };
@@ -81,7 +109,7 @@ export function setSwipeMetrics(
     patch: Partial<MessageTurnMetrics>,
 ): Record<string, unknown> {
     const table = { ...(node.extra?.tipsy_metrics as Record<string, MessageTurnMetrics> | undefined) };
-    const next: Record<string, number | undefined> = { ...(table[swipe] ?? {}) };
+    const next: MessageTurnMetrics = { ...(table[swipe] ?? {}) };
     for (const [key, value] of Object.entries(patch)) {
         if (value === undefined) delete next[key];
         else next[key] = value;

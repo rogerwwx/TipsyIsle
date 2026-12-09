@@ -3,6 +3,7 @@ import { hasSubstantialOuterProse, mountMediaSlot } from '../plugins/native/pros
 import { findSandboxParagraphAnchor, isInteractiveWidgetDocument } from '../sandbox/sandbox-media-shim';
 import { matchReaderFilm } from './reader-film-anchor';
 import { createPhotoStack, photoGroups } from '../plugins/native/photo-stack';
+import { filmMenuCss,filmMenuSvg } from '../plugins/native/film-menu';
 
 export interface CompatFilmSurfaceAction {
     id: string;
@@ -13,6 +14,7 @@ export interface CompatFilmSurfaceAction {
 }
 
 export interface CompatFilmSlot {
+    studioSheet?:boolean;
     sceneGroup?:string;
     list?:boolean;
     waiting?:boolean;
@@ -39,7 +41,7 @@ export interface CompatFilmSlot {
 
 export interface CompatFilmActionRequest {
     key: string;
-    action: 'previous' | 'next' | 'reroll' | 'bookmark' | 'stage' | 'save' | 'lightbox' | 'command' | 'custom' | 'delete';
+    action: 'previous' | 'next' | 'reroll' | 'bookmark' | 'stage' | 'save' | 'lightbox' | 'tools' | 'command' | 'custom' | 'delete';
     commandId?: string;
     customId?: string;
     mediaId?: string;
@@ -63,9 +65,9 @@ const FILM_SHADOW_CSS = `
     contain: layout style !important;
 }
 :host([data-folded="1"]) {
-    height: 0 !important;
+    height: auto !important;
     min-height: 0 !important;
-    margin: 0 !important;
+    margin: 8px 0 !important;
     overflow: visible !important;
     contain: none !important;
 }
@@ -179,6 +181,8 @@ figcaption.is-developing .ti-darkroom-caption-title {
     text-overflow: ellipsis;
     white-space: nowrap;
 }
+.ti-darkroom[data-silver=true] {color:#f2f4f8;border-color:#ffffff26;}
+.ti-darkroom[data-silver=true] :is(.ti-film-dock,figcaption,.ti-darkroom-corners,.ti-darkroom-shimmer){filter:grayscale(1);}
 .ti-film-dock {
     position: absolute;
     top: 8px;
@@ -276,17 +280,15 @@ figcaption.is-developing .ti-darkroom-caption-title {
     color: #e8b86d;
 }
 .ti-margin-tab {
-    position: relative;
-    height: 0;
-    z-index: 3;
+    display:block; max-width:100%; clear:both;
     text-align: end;
 }
 .ti-margin-tab button {
     position: relative;
-    display: inline-flex;
+    display: inline-block;
     align-items: center;
     gap: 5px;
-    max-width: 14rem;
+    max-width: min(100%,14rem);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -403,7 +405,7 @@ function attachClosedShadow(
     const shadow = createRoot();
     if (!shadow) return host;
     const style = doc.createElement('style');
-    style.textContent = FILM_SHADOW_CSS;
+    style.textContent = FILM_SHADOW_CSS+filmMenuCss;
     const container = doc.createElement('div');
     shadow.appendChild(style);
     shadow.appendChild(container);
@@ -648,20 +650,6 @@ export function createFilmSurface({
                 emitAction(surface, { action: 'bookmark' }),
             );
             tab.appendChild(toggleBtn);
-            if (media) {
-                const preview = doc.createElement('div');
-                preview.className = 'ti-margin-preview';
-                preview.setAttribute('aria-hidden', 'true');
-                const img = doc.createElement('img');
-                img.src = media.url;
-                img.alt = '';
-                const cap = doc.createElement('span');
-                cap.textContent = slot.label;
-                preview.appendChild(img);
-                preview.appendChild(cap);
-                tab.appendChild(preview);
-                surface.bookmarkPreviewImg = img;
-            }
             if (slot.fault) {
                 const err = doc.createElement('span');
                 err.className = 'ti-margin-fault';
@@ -684,7 +672,7 @@ export function createFilmSurface({
                 surface.dockToggle.setAttribute('aria-label', open ? '收起胶片操作栏' : '展开胶片操作栏');
                 surface.dockToggle.title = open ? '收起操作' : '浮光暗房工具';
                 while (surface.dockToggle.firstChild) surface.dockToggle.removeChild(surface.dockToggle.firstChild);
-                if (open) {
+                if(surface.slot.studioSheet){surface.dockToggle.classList.add('ti-film-menu');surface.dockToggle.innerHTML=filmMenuSvg;}else if (open) {
                     const closeMark = doc.createElement('span');
                     closeMark.textContent = '✕';
                     surface.dockToggle.appendChild(closeMark);
@@ -694,7 +682,7 @@ export function createFilmSurface({
                     ring.setAttribute('aria-hidden', 'true');
                     surface.dockToggle.appendChild(ring);
                 }
-                if (surface.slot.takeCount > 1) {
+                if (!surface.slot.studioSheet && surface.slot.takeCount > 1) {
                     const badge = doc.createElement('span');
                     badge.textContent = `Take ${surface.slot.takeIndex + 1}/${surface.slot.takeCount}`;
                     surface.dockToggle.appendChild(badge);
@@ -718,7 +706,7 @@ export function createFilmSurface({
             const dockToggle = doc.createElement('button');
             dockToggle.type = 'button';
             dockToggle.className = 'ti-film-dock-toggle';
-            listenTrusted(dockToggle, () => setToolsOpenState(!surface.toolsOpen), nativeAddEventListener);
+            listenTrusted(dockToggle, () => surface.slot.studioSheet?emitAction(surface,{action:'tools'}):setToolsOpenState(!surface.toolsOpen), nativeAddEventListener);
             const tools = doc.createElement('div');
             tools.className = 'ti-film-tools';
             dock.appendChild(dockToggle);
@@ -744,6 +732,7 @@ export function createFilmSurface({
         const paletteA = slot.palette?.[0] ?? '#25221f';
         const paletteB = slot.palette?.[1] ?? '#3a3128';
         figure.className = `ti-darkroom${slot.presentation === 'polaroid' ? ' ti-polaroid' : ''}`;
+        figure.setAttribute('data-silver',String(!!slot.studioSheet));
         figure.setAttribute('aria-busy', developing ? 'true' : 'false');
         figure.style.aspectRatio = (slot.ratio || '3:2').replace(':', ' / ');
         figure.style.backgroundImage = `linear-gradient(135deg, ${paletteA}, ${paletteB})`;

@@ -42,5 +42,21 @@ test('Gemini and GPT Image send the same two ordered images with readable identi
     assert.match(calls[1].body.get('prompt'),/Reference Image 2 \(character\): Chen/);
     assert.deepEqual(await Promise.all(calls[1].body.getAll('image[]').map(file=>file.text())),['AB','C']);
     assert.equal(openai.promptReceipt.sections[0].text,calls[1].body.get('prompt'));
+    assert.deepEqual(openai.promptReceipt.references,[{image:reference('AB'),label:'Ana + Ben · 组合图'},{image:reference('C'),label:'Chen · 单人图'}]);
     assert.equal(calls.length,2);
+});
+test('three single references stay labelled in the Android GPT edit and Gemini payload and receipt',async()=>{
+    const actors=['NPC A','NPC B','Player'].map((name,index)=>({name,prompt:index===2?'back, silver wavy hair, navy coat, avoid facing camera':'profile',reference:{source:'media',id:`ref${index}`}}));
+    for (const protocol of ['openai','gemini']) {
+        const plan=await generateImage({baseUrl:'https://example.test/v1',providerKind:protocol,model:protocol==='openai'?'gpt-image-2.6':'gemini-image'}, {kind:'image',connection:'image',prompt:'At the station.',actors,singleSubmission:true}, 'owner',[],new AbortController().signal,true);
+        if(protocol==='openai'){assert.deepEqual(await Promise.all(plan.body.getAll('image[]').map(file=>file.text())),['ref0','ref1','ref2']);assert.match(plan.body.get('prompt'),/Reference Image 3 \(character\): Player/);}
+        else {const parts=JSON.parse(plan.body).contents[0].parts;assert.equal(parts.filter(part=>part.inlineData).length,3);assert.match(parts[4].text,/Player/);}
+        assert.deepEqual(plan.receipt.references.map(ref=>ref.label),['NPC A · 单人图','NPC B · 单人图','Player · 单人图']);
+    }
+});
+
+test('reference-free retry reports text only, not the rejected portrait',async context=>{
+    context.mock.method(globalThis,'fetch',async url=>url.endsWith('/edits')?new Response('',{status:400}):Response.json({data:[{b64_json:'AA=='}]}));
+    const {promptReceipt}=await generateImage({baseUrl:'https://images.example.test/v1',providerKind:'openai',model:'gpt-image-1'},{kind:'image',connection:'img',prompt:'Hello',actors:[{name:'Ana',prompt:'waving',reference:{source:'media',id:'a'}}]},'owner',[],new AbortController().signal);
+    assert.deepEqual(promptReceipt.references,[{label:'Ana · 仅文字'}]);
 });

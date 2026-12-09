@@ -9,7 +9,7 @@ import { CompatibilityLoading } from './CompatibilityLoading';
 import { CompatibilityFilms } from './CompatibilityFilms';
 
 /** Separate origin: nested documents share APIs without accessing the application origin. */
-export function CompatibilityChat({ session, visible = true, readingActive = true, extensionPanel = false, closeExtensionPanel, replyId, jumpRequest, jumpMode, onReadingActivity, onReplyPosition }: {
+export function CompatibilityChat({ session, visible = true, readingActive = true, extensionPanel = false, closeExtensionPanel, replyId, jumpTarget,jumpRequest, jumpMode, onReadingActivity, onReplyPosition }: {
     session: string; revision: unknown; visible?: boolean; readingActive?: boolean; extensionPanel?: boolean; closeExtensionPanel?: () => void;
 } & ReadingNavigationProps) {
     const frame = useRef<HTMLIFrameElement>(null);
@@ -51,10 +51,10 @@ export function CompatibilityChat({ session, visible = true, readingActive = tru
     const lastJump = useRef(jumpRequest);
     useEffect(() => {
         if (!visible || !jumpRequest || lastJump.current === jumpRequest) return;
-        if (jumpMode !== 'latest-bottom' && !replyId) return;
+        if (jumpMode !== 'latest-bottom' && !jumpTarget && !replyId) return;
         lastJump.current = jumpRequest;
-        frame.current?.contentWindow?.postMessage({ kind: 'compat:reading-jump', session, replyId, mode: jumpMode ?? 'reply-start' }, compatibilityOrigin);
-    }, [jumpRequest, jumpMode, replyId, session, visible]);
+        frame.current?.contentWindow?.postMessage({ kind: 'compat:reading-jump', session, replyId:jumpTarget??replyId, mode: jumpMode ?? 'reply-start' }, compatibilityOrigin);
+    }, [jumpRequest, jumpMode, jumpTarget,replyId, session, visible]);
     const publishPresentation = () => {
         const { layoutMode, streamLoadingSprite } = themeEngineStore.getState();
         const tokens = readingThemeTokens();

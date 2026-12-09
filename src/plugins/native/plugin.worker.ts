@@ -41,7 +41,7 @@ async function run(job: VmJob) {
     };
     try {
         const bridge = own(vm.newFunction('tipsyRpc', (method, args) => {
-            if (['migrate','verify','tdbHook','personaImage','indexReferences','prepareAttachment','compileAttachment'].includes(job.mode)) throw new Error('此阶段不允许调用宿主');
+            if (['migrate','verify','tdbHook','personaImage','indexReferences','mediaLabels','prepareAttachment','compileAttachment'].includes(job.mode)) throw new Error('此阶段不允许调用宿主');
             if (++requests > vmLimits.rpcCalls) throw new Error('插件操作超过接口调用次数限制');
             const data = { kind: 'rpc' as const, id: requests, method: text(method), args: text(args) };
             const deferred = vm.newPromise();
@@ -52,7 +52,7 @@ async function run(job: VmJob) {
         vm.setProp(vm.global, '__tipsy_bridge__', bridge);
         const result = withCpu(() => {
             const runner = own(vm.unwrapResult(vm.evalCode(prepare, 'tipsy-sdk.js')));
-            if (job.mode === 'migrate' || job.mode === 'tdbHook' || isPromptMode(job.mode)) {
+            if (job.mode === 'migrate' || job.mode === 'tdbHook' || job.mode==='mediaLabels' || isPromptMode(job.mode)) {
                 // Read-only tasks do not observe device time or ambient randomness.
                 vm.unwrapResult(vm.evalCode(`Date.now = () => 0; globalThis.Date = undefined; Math.random = () => { throw new Error('此阶段不提供随机数'); };`, 'tipsy-deterministic.js')).dispose();
             }

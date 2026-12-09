@@ -18,8 +18,45 @@ import { liveStory } from './story-port';
 const PRIVATE_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\]|::1|0\.0\.0\.0|10\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.)/i;
 const remoteAssetCache = new Map<string, Blob>();
 let remoteAssetCacheBytes = 0;
-const REMOTE_CACHE_MAX_ITEMS = 24;
+const REMOTE_CACHE_MAX_ITEMS = 64;
 const REMOTE_CACHE_MAX_BYTES = 48 * 1024 * 1024;
+const GALLERY_CACHE_TTL_MS = 2000;
+const galleryCache = new Map<string, { expiresAt: number; promise: Promise<Awaited<ReturnType<typeof readStoryGallery>> | null> }>();
+const pendingAssetFetch = new Map<string, Promise<Blob>>();
+
+function cachedStoryGallery(cardId: string) {
+    const now = Date.now();
+    const existing = galleryCache.get(cardId);
+    if (existing && existing.expiresAt > now) return existing.promise;
+    const promise = readStoryGallery(cardId).catch(() => null);
+    galleryCache.set(cardId, { expiresAt: now + GALLERY_CACHE_TTL_MS, promise });
+    return promise;
+}
+
+function dedupAssetFetch(cacheKey: string, signal: AbortSignal, loader: (fetchSignal: AbortSignal) => Promise<Blob>): Promise<Blob> {
+    const cached = remoteAssetCache.get(cacheKey);
+    if (cached) return Promise.resolve(cached);
+    signal.throwIfAborted();
+    let shared = pendingAssetFetch.get(cacheKey);
+    if (!shared) {
+        shared = loader(AbortSignal.timeout(30_000)).then(blob => {
+            cacheRemoteAsset(cacheKey, blob);
+            return blob;
+        }).finally(() => {
+            pendingAssetFetch.delete(cacheKey);
+        });
+        pendingAssetFetch.set(cacheKey, shared);
+    }
+    return new Promise<Blob>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+        if (signal.aborted) { onAbort(); return; }
+        signal.addEventListener('abort', onAbort, { once: true });
+        shared!.then(
+            blob => { signal.removeEventListener('abort', onAbort); resolve(blob); },
+            err => { signal.removeEventListener('abort', onAbort); reject(err); },
+        );
+    });
+}
 
 function sniffImageMime(bytes: Uint8Array): 'image/png' | 'image/jpeg' | 'image/webp' | null {
     if (bytes.length < 12) return null;
@@ -77,11 +114,11 @@ export function participants(personaSnapshot?: { profile?: UserPersona }): Story
     ];
 }
 
-export async function visualSources(nsfwMode: ContentMode = 'sfw') {
+export async function visualSources(nsfwMode: ContentMode = 'sfw', includeCardImages=false) {
     const card = getActiveCharacter();
     const bound = getCharacterWorldbooks(card);
     const names = new Set([bound.primary, ...bound.additional]);
-    const gallery = await readStoryGallery(card.id).catch(() => null);
+    const gallery = await cachedStoryGallery(card.id);
     const books = [
         card.characterBook,
         card.embeddedLorebook,
@@ -94,6 +131,7 @@ export async function visualSources(nsfwMode: ContentMode = 'sfw') {
         people: index.people,
         profiles: index.profiles,
         gallery: index.gallery,
+        ...(includeCardImages && {cardImages:[...index.assetsById.values()].filter(asset=>!asset.localGalleryPath || !index.gallery.includes(asset.localGalleryPath)).slice(0,256).map(asset=>({source:'card.asset' as const,characterId:card.id,assetId:asset.assetId}))}),
         characters: index.characters,
         worldContext: index.worldContext,
         inferredStyle: index.inferredStyle,
@@ -126,7 +164,7 @@ export async function resolveReference(
     if (ref.source === 'card.asset') {
         const bound = getCharacterWorldbooks(card);
         const names = new Set([bound.primary, ...bound.additional]);
-        const gallery = await readStoryGallery(card.id).catch(() => null);
+        const gallery = await cachedStoryGallery(card.id);
         const books = [
             card.characterBook,
             card.embeddedLorebook,
@@ -137,71 +175,79 @@ export async function resolveReference(
         if (!asset) throw new Error('角色卡参考图不存在');
 
         if (asset.localGalleryPath && gallery?.files.includes(asset.localGalleryPath)) {
+            const localKey = `gallery:${card.id}:${gallery.version}:${asset.localGalleryPath}`;
             const url = [card.id, gallery.version, ...asset.localGalleryPath.split('/')].map(encodeURIComponent).join('/');
-            const response = await platformFetch(`${compatibilityOrigin}/local-gallery/${url}`, { signal });
-            if (response.ok) return readLimited(response, mediaLimit, signal);
-        }
-
-        const cacheKey = `${card.id}:${ref.assetId}`;
-        const cached = remoteAssetCache.get(cacheKey);
-        if (cached) return cached;
-
-        const urls = [asset.url, ...(asset.fallbackUrls ?? [])].filter((item): item is string => !!item);
-        const gateway = (await detectRuntimeFlavor()) === 'local-gateway';
-        for (const rawUrl of urls) {
-            signal.throwIfAborted();
             try {
-                const parsed = httpEndpoint(rawUrl);
-                if (
-                    PRIVATE_HOST_RE.test(parsed.hostname) ||
-                    (typeof location !== 'undefined' && location.origin === parsed.origin)
-                ) {
-                    continue;
-                }
-                const response = gateway
-                    ? await fetch('/api/tipsy-isle/llm/image', {
-                        method: 'POST',
-                        signal,
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({
-                            url: parsed.href,
-                            method: 'GET',
-                            protocol: 'result_url',
-                            approvedOrigin: parsed.origin,
-                        }),
-                    })
-                    : await platformFetch(parsed.href, {
-                        signal,
-                        redirect: 'error',
-                        credentials: 'omit',
-                    });
-                if (!response.ok) {
-                    await response.body?.cancel();
-                    continue;
-                }
-                const limited = await readLimited(response, mediaLimit, signal);
-                const bytes = new Uint8Array(await limited.arrayBuffer());
-                const mime = sniffImageMime(bytes);
-                if (!mime) continue;
-                const blob = new Blob([bytes], { type: mime });
-                cacheRemoteAsset(cacheKey, blob);
-                return blob;
+                return await dedupAssetFetch(localKey, signal, async fetchSignal => {
+                    const response = await platformFetch(`${compatibilityOrigin}/local-gallery/${url}`, { signal: fetchSignal });
+                    if (!response.ok) throw new Error('读取图库失败');
+                    return readLimited(response, mediaLimit, fetchSignal);
+                });
             } catch (error) {
                 if (signal.aborted) throw error;
             }
         }
-        throw new Error('远程参考图加载失败');
+
+        const cacheKey = `${card.id}:${ref.assetId}`;
+        const urls = [asset.url, ...(asset.fallbackUrls ?? [])].filter((item): item is string => !!item);
+        return dedupAssetFetch(cacheKey, signal, async fetchSignal => {
+            const gateway = (await detectRuntimeFlavor()) === 'local-gateway';
+            for (const rawUrl of urls) {
+                fetchSignal.throwIfAborted();
+                try {
+                    const parsed = httpEndpoint(rawUrl);
+                    if (
+                        PRIVATE_HOST_RE.test(parsed.hostname) ||
+                        (typeof location !== 'undefined' && location.origin === parsed.origin)
+                    ) {
+                        continue;
+                    }
+                    const response = gateway
+                        ? await fetch('/api/tipsy-isle/llm/image', {
+                            method: 'POST',
+                            signal: fetchSignal,
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify({
+                                url: parsed.href,
+                                method: 'GET',
+                                protocol: 'result_url',
+                                approvedOrigin: parsed.origin,
+                            }),
+                        })
+                        : await platformFetch(parsed.href, {
+                            signal: fetchSignal,
+                            redirect: 'error',
+                            credentials: 'omit',
+                        });
+                    if (!response.ok) {
+                        await response.body?.cancel();
+                        continue;
+                    }
+                    const limited = await readLimited(response, mediaLimit, fetchSignal);
+                    const bytes = new Uint8Array(await limited.arrayBuffer());
+                    const mime = sniffImageMime(bytes);
+                    if (!mime) continue;
+                    return new Blob([bytes], { type: mime });
+                } catch (error) {
+                    if (fetchSignal.aborted) throw error;
+                }
+            }
+            throw new Error('远程参考图加载失败');
+        });
     }
     if (ref.source === 'story.gallery') {
-        const info = await readStoryGallery(card.id);
+        const info = await cachedStoryGallery(card.id);
         if (nsfwMode === 'suggestive' && hasBareExposure(ref.path.replace(/[_/]+/g, ' '))) throw new Error('参考图不符合当前插图尺度');
         if (!info?.files.includes(ref.path) || ref.path.split(/[\\/]/).some((part) => !part || part === '..' || part === '.')) {
             throw new Error('图库图片不存在');
         }
+        const galleryKey = `gallery:${card.id}:${info.version}:${ref.path}`;
         const url = [card.id, info.version, ...ref.path.split('/')].map(encodeURIComponent).join('/');
-        const response = await platformFetch(`${compatibilityOrigin}/local-gallery/${url}`, { signal });
-        if (!response.ok) throw new Error('读取图库失败');
-        return readLimited(response, mediaLimit, signal);
+        return dedupAssetFetch(galleryKey, signal, async fetchSignal => {
+            const response = await platformFetch(`${compatibilityOrigin}/local-gallery/${url}`, { signal: fetchSignal });
+            if (!response.ok) throw new Error('读取图库失败');
+            return readLimited(response, mediaLimit, fetchSignal);
+        });
     }
     const image = ref.source === 'persona.avatar' ? getActivePersona()?.image : card.avatar;
     if (!image || !/^data:image\/(?:png|jpeg|webp);base64,/i.test(image)) {

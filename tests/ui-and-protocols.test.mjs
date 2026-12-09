@@ -31,6 +31,7 @@ const {
     requestOpenAiResponsesCompletion,
     openAiResponsesReplyAdapter,
     requestGeminiCompletion,
+    buildGeminiConversation,
     geminiReplyAdapter,
     claudeReplyAdapter,
     streamLlmCompletion,
@@ -47,6 +48,7 @@ const {
     tokenDisplayBucket,
     formatApproxTokens,
     formatReplyDuration,
+    cacheHitRate, completionMetrics, outputLabel, metricDetails, replayBufferedReply,
     readMessageMetrics,
     setSwipeMetrics,
     resolveReplyJumpMode,
@@ -268,6 +270,26 @@ test('requestGeminiCompletion enables includeThoughts on auto reasoning for thin
     assert.deepEqual(JSON.parse(String(calls[4].init.body)).generationConfig.thinkingConfig, { includeThoughts: false, thinkingBudget: 0 });
 });
 
+test('Gemini joins adjacent prose without moving image or signed tool parts', async () => {
+    const body = await buildGeminiConversation({ model: 'gemini-3.6-flash', useSystemPrompt: true,
+        promptNames: { userName: 'Player', charName: 'Partner' }, messages: [
+            { role: 'system', content: 'Identity' },
+            { role: 'system', name: 'example_user', content: 'Sample' },
+            { role: 'user', content: 'Before image', images: ['data:image/png;base64,aA=='] },
+            { role: 'system', name: 'example_assistant', content: 'After image' },
+            { role: 'assistant', content: 'Signed', thoughtSignature: 'signed-text' },
+            { role: 'assistant', content: '', tool_calls: [{ id: 'call', type: 'function', function: { name: 'lookup', arguments: '{}' }, thought_signature: 'signed-call' }] },
+            { role: 'tool', name: 'lookup', tool_call_id: 'call', content: '{"ok":true}' },
+            { role: 'assistant', content: 'Prefill' },
+        ] });
+    assert.deepEqual(body.systemInstruction, { parts: [{ text: 'Identity\n\nPlayer: Sample' }] });
+    assert.deepEqual(body.contents, [
+        { role: 'user', parts: [{ text: 'Before image' }, { inlineData: { mimeType: 'image/png', data: 'aA==' } }, { text: 'Partner: After image' }] },
+        { role: 'model', parts: [{ text: 'Signed', thoughtSignature: 'signed-text' }, { functionCall: { name: 'lookup', id: 'call', args: {} }, thoughtSignature: 'signed-call' }] },
+        { role: 'user', parts: [{ functionResponse: { name: 'lookup', id: 'call', response: { ok: true } } }, { text: 'Prefill' }] },
+    ]);
+});
+
 test('geminiReplyAdapter preserves reasoning, prose, thoughtSignature, and finishReason on terminal chunks', () => {
     const adapt = geminiReplyAdapter();
     const thoughtChunk = adapt({
@@ -419,6 +441,42 @@ test('message-metrics formats rough 100-step tokens, live/final durations, reads
         extra: { tipsy_generation_incomplete: true, tipsy_metrics: { 0: { startedAt: 1000, outputTokens: 200 } } },
     };
     assert.deepEqual(readMessageMetrics(liveAssistant), { startedAt: 1000, outputTokens: 200, isLive: true });
+});
+
+test('native SSE merges Claude start/delta and reads Gemini and Responses cache usage', async () => {
+    const replay = (source, packets) => replayBufferedReply(new Response(packets.map(packet => `data: ${JSON.stringify(packet)}\n\n`).join(''),
+        {headers:{'Content-Type':'text/event-stream'}}), source, true, () => {});
+    const claude = await replay('claude', [
+        {type:'message_start', message:{usage:{input_tokens:4, cache_read_input_tokens:90, cache_creation_input_tokens:6, output_tokens:1}}},
+        {type:'content_block_delta', delta:{type:'text_delta', text:'ok'}},
+        {type:'message_delta', delta:{stop_reason:'end_turn'}, usage:{output_tokens:8}},
+    ]);
+    assert.deepEqual(claude.usage, {promptTokens:100, cachedTokens:90, cacheWriteTokens:6, outputTokens:8});
+    const gemini = await replay('gemini', [{candidates:[{content:{parts:[{text:'ok'}]}, finishReason:'STOP'}]},
+        {usageMetadata:{promptTokenCount:200, cachedContentTokenCount:50, candidatesTokenCount:3, thoughtsTokenCount:2}}]);
+    assert.deepEqual(gemini.usage, {promptTokens:200, cachedTokens:50, outputTokens:5});
+    const responses = await replay('openai-responses', [{type:'response.output_text.delta', delta:'ok'},
+        {type:'response.completed', response:{usage:{input_tokens:80, input_tokens_details:{cached_tokens:30}, output_tokens:7}}}]);
+    assert.deepEqual(responses.usage, {promptTokens:80, cachedTokens:30, outputTokens:7});
+});
+
+test('swipes preserve measured usage without inventing cache hits or per-candidate output', () => {
+    const node = {role:'assistant', content:'answer', floor:1, activeSwipeIndex:0};
+    const usage = {promptTokens:100, cachedTokens:92, cacheWriteTokens:6, outputTokens:4100};
+    node.extra = setSwipeMetrics(node, 0, completionMetrics(usage, 3, true));
+    node.extra = setSwipeMetrics(node, 1, completionMetrics({...usage, cachedTokens:0}, 42, false));
+    node.extra = setSwipeMetrics(node, 2, {outputTokens:49});
+    const saved = JSON.parse(JSON.stringify(node));
+    const measured = readMessageMetrics(saved), estimated = readMessageMetrics(saved, 1), legacy = readMessageMetrics(saved, 2);
+    assert.equal(cacheHitRate(measured), 92);
+    assert.equal(outputLabel(measured), '4.1k');
+    assert.equal(outputLabel({...measured,outputTokens:0}), '0');
+    assert.equal(new Map(metricDetails(measured)).get('缓存命中 Token'), '92 (92%)');
+    assert.equal(cacheHitRate(estimated), 0);
+    assert.equal(outputLabel(estimated), '~42');
+    assert.equal(cacheHitRate(legacy), undefined);
+    assert.equal(cacheHitRate({promptTokens:0,cachedTokens:0}), undefined);
+    assert.equal(outputLabel(legacy), '~49');
 });
 
 test('LLM adapters and streamLlmCompletion passively capture prompt and completion token usage', async () => {

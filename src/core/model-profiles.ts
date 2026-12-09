@@ -1,4 +1,8 @@
+import { connectionLimit, defaultConnectionLimit } from '../pipeline/context-budget';
+
 export interface StoryConnectionProfile {
+    contextWindow: number;
+    maxOutputTokens?: number;
     id: string;
     name: string;
     source: string;
@@ -11,6 +15,7 @@ export interface StoryConnectionProfile {
 }
 
 export const DEFAULT_CONNECTION_PROFILE_VALUES = {
+    contextWindow: defaultConnectionLimit,
     source: 'openai',
     baseUrl: 'https://api.openai.com/v1',
     apiKey: '',
@@ -62,6 +67,20 @@ function pickValid(value: unknown, valid: ReadonlySet<string>, fallback: string)
     return typeof value === 'string' && valid.has(value) ? value : fallback;
 }
 
+function outputLimit(value: unknown): number | undefined {
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+export function archiveModelParameters(profile: StoryConnectionProfile, output: number): Record<string,unknown> {
+    let origin: string;
+    try { origin = new URL(profile.baseUrl).origin; } catch { return {max_tokens:output}; }
+    const openai = origin === 'https://api.openai.com' && ['openai','openai-responses'].includes(profile.source)
+        && /^(?:o3(?:-mini)?|o4-mini|gpt-5(?:\.\d+)?(?:-mini|-nano)?)(?:-\d{4}-\d{2}-\d{2})?$/.test(profile.model);
+    const gemini = origin === 'https://generativelanguage.googleapis.com' && profile.source === 'makersuite' && /^gemini-(?:2\.5|3(?:\.\d+)?)-(?:flash|pro)(?:-|$)/.test(profile.model);
+    return {...(openai && profile.source==='openai' ? {max_completion_tokens:output} : {max_tokens:output}),...((openai || gemini) && {reasoning_effort:'low'})};
+}
+
 export function normalizeConnectionProfile(raw: unknown): StoryConnectionProfile | null {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const item = raw as Record<string, unknown>;
@@ -74,6 +93,8 @@ export function normalizeConnectionProfile(raw: unknown): StoryConnectionProfile
     return {
         id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `profile_${name}`,
         name,
+        contextWindow: connectionLimit(item.contextWindow),
+        maxOutputTokens: outputLimit(item.maxOutputTokens),
         source,
         baseUrl: typeof item.baseUrl === 'string' ? item.baseUrl.trim() : defaults.baseUrl,
         apiKey: typeof item.apiKey === 'string' ? item.apiKey : '',
@@ -124,6 +145,8 @@ export function profileFromSettings(
     return {
         id: existingId?.trim() || `conn_${crypto.randomUUID()}`,
         name: label,
+        contextWindow: connectionLimit(values['api.context_window']),
+        maxOutputTokens: outputLimit(values['api.max_output_tokens']),
         source,
         baseUrl: typeof values['api.custom_url'] === 'string' ? values['api.custom_url'].trim() : defaults.baseUrl,
         apiKey: typeof values['api.key'] === 'string' ? values['api.key'] : '',
@@ -146,6 +169,8 @@ export function settingsPatchFromProfile(profile: StoryConnectionProfile): Recor
         'api.custom_url': normalized.baseUrl,
         'api.key': normalized.apiKey,
         'api.model': normalized.model,
+        'api.context_window': normalized.contextWindow,
+        'api.max_output_tokens': 'maxOutputTokens' in normalized ? normalized.maxOutputTokens ?? 0 : 0,
         'sampler.reasoning_effort': normalized.reasoningEffort,
         'sampler.prompt_post_processing': normalized.promptPostProcessing,
         'sampler.use_sysprompt': normalized.useSystemPrompt,
@@ -187,6 +212,8 @@ export const PROFILE_OWNED_SETTING_KEYS = [
     'api.custom_url',
     'api.key',
     'api.model',
+    'api.context_window',
+    'api.max_output_tokens',
     'sampler.reasoning_effort',
     'sampler.prompt_post_processing',
     'sampler.use_sysprompt',
@@ -206,6 +233,8 @@ export function findMatchingConnectionProfile(
         profile.source === source &&
         profile.baseUrl === baseUrl &&
         profile.model === model &&
+        profile.contextWindow === connectionLimit(values['api.context_window']) &&
+        profile.maxOutputTokens === outputLimit(values['api.max_output_tokens']) &&
         profile.apiKey === apiKey,
     );
 }

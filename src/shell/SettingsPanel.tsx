@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react';
 import { SchemaFormRenderer } from '../registry/SchemaFormRenderer';
 import { countPendingSettingsChanges, settingsDraftStore, discardSettingsDraft, SettingsDraftProvider, useSettingsEditor } from '../registry/settings-draft';
+import { parseConnectionProfiles } from '../core/model-profiles';
+import { bypassedHistoryCards } from '../pipeline/narrative-text';
 import { commitSettingsDraft } from './settings-draft-actions';
 import { ExtensionManager } from './ExtensionManager';
 import { LanSyncPanel } from './LanSyncPanel';
@@ -16,6 +18,8 @@ import type { StreamDisplayMode } from '../pipeline/streaming-message';
 import { NativePluginManager } from '../plugins/native/PluginManager';
 import { PersonaSettings } from './PersonaSettings';
 import { nativeAppUpdates } from '../core/native-runtime';
+import { androidGenerationAvailable } from '../core/android-generation';
+import { AndroidBackgroundSettings } from './AndroidBackgroundSettings';
 import { checkAppUpdate, showCurrentReleaseNotes } from '../core/app-update';
 import { DiagnosticLogPanel } from './DiagnosticLogPanel';
 import { StoryModelProfilesBar } from './StoryModelProfilesBar';
@@ -33,7 +37,8 @@ export function SettingsPanel(props: SettingsPanelProps) {
 }
 function SettingsPanelContent({ advancedTools, dataTools, onOpenAppearance, onOpenAssets, initialCategory = 'connection' }: SettingsPanelProps) {
     const workspace = workspaceStore.useStore();
-    const { fields, setValues: setSchemaValues } = useSettingsEditor();
+    const { fields, values, setValues: setSchemaValues } = useSettingsEditor();
+    const bypassCards = bypassedHistoryCards(values);
     const draft = settingsDraftStore.useStore();
     const changed = countPendingSettingsChanges(draft);
     const saving = draft.saving;
@@ -95,12 +100,12 @@ function SettingsPanelContent({ advancedTools, dataTools, onOpenAppearance, onOp
             {category === 'connection' && <>
                 <SettingsSection title="剧情模型">
                     <StoryModelProfilesBar />
-                    {renderFields(['api.chat_completion_source', 'api.custom_url', 'api.key', 'api.model'])}
+                    {renderFields(['api.chat_completion_source', 'api.custom_url', 'api.key', 'api.model', 'api.context_window','api.max_output_tokens'])}
                 </SettingsSection>
                 <SettingsSection title="生成参数与上下文">
                     {renderFields(['sampler.temperature', 'sampler.max_tokens', 'sampler.context_max_tokens'])}
                     <div className="ttm-settings-inline-bar">
-                        <span>推荐：上下文 262K · 回复上限 16K · 世界书 50%</span>
+                        <span>预设默认：上下文 262K · 回复上限 16K · 世界书 50%；不会扩大连接窗口。</span>
                         <button type="button" className="ttm-mini-btn" onClick={() => {
                             setSchemaValues(Object.fromEntries(['sampler.context_max_tokens', 'sampler.max_tokens', 'lorebook.budget_percent', 'mvu.max_tokens']
                                 .map(id => [id, fields[id].defaultValue])));
@@ -112,6 +117,19 @@ function SettingsPanelContent({ advancedTools, dataTools, onOpenAppearance, onOp
                 <button type="button" className="ttm-settings-link" onClick={() => navigate('story')}>前往「故事运行」配置额外变量解析<Icon name="arrow" width={17} height={17} /></button>
             </>}
             {category === 'story' && <>
+                <SettingsSection title="场景归档">
+                    <label>摘要连接<select className="ttm-select-input" value={String(values['memory.profile'] ?? '')} onChange={event => setSchemaValues({ 'memory.profile': event.target.value })}>
+                        <option value="">不使用，只裁剪历史</option><option value="current">复用当前剧情连接</option>
+                        {parseConnectionProfiles(values['api.connection_profiles']).map(profile => <option key={profile.id} value={profile.id}>{profile.name}</option>)}
+                    </select></label>
+                    <p className="ttm-asset-help">归档会把所选路线的旧场景原文发送给这个连接，可能产生费用。没有结束的场景不会冻结。</p>
+                    {renderFields(['memory.auto', 'memory.high', 'memory.low', 'memory.vector_recall'])}
+                    <SettingsDisclosure title="旧楼发送净化优化器">
+                        <p className="ttm-asset-help">在卡片发送正则之后处理；最近两楼不做宿主净化。只调整发送副本，不改存档。</p>
+                        {renderFields(['memory.compact_history_markup','memory.hide_history_drafts','memory.hide_history_patches','memory.history_hidden_tags'])}
+                        {workspace.activeCharacterId && <label><input type="checkbox" checked={bypassCards.includes(workspace.activeCharacterId)} onChange={event=>setSchemaValues({'memory.history_bypass_cards':event.target.checked ? [...bypassCards,workspace.activeCharacterId] : bypassCards.filter(id=>id!==workspace.activeCharacterId)})}/> 对当前角色卡停用宿主净化（保留卡片发送正则）</label>}
+                    </SettingsDisclosure>
+                </SettingsSection>
                 <MvuSettingsPanel />
                 <SettingsSection title="互动页面、脚本与正则">
                     {renderFields(['sandbox.enable_html_frames', 'helper.render_depth'])}
@@ -153,6 +171,7 @@ function SettingsPanelContent({ advancedTools, dataTools, onOpenAppearance, onOp
                 <SettingsDisclosure title="酒馆兼容扩展"><ExtensionManager /></SettingsDisclosure>
             </>}
             {category === 'advanced' && <>
+                {androidGenerationAvailable() && <AndroidBackgroundSettings />}
                 <SettingsSection title="应用更新" description={`当前版本：TipsyIsle ${app.version}`}>
                     <div className="ttm-app-update-buttons">
                         <button type="button" className="ttm-btn-secondary" onClick={event => showCurrentReleaseNotes(event.currentTarget)}><Icon name="book" width={16} height={16} />查看当前版本日志</button>

@@ -4,7 +4,6 @@ import { ModelNameInput } from '../../registry/ModelNameInput';
 import { workspaceStore } from '../../store/workspace-store';
 import { resourceChoices } from './asset-data';
 import { workflow } from './image-protocol';
-import { SettingHelpField } from './SettingHelpField';
 import type { InstalledPlugin, PluginAccess } from './catalog';
 import { connectionChoices, connectionStore, loadConnections, removeConnection, saveConnection, type ConnectionInput } from './connections';
 
@@ -33,7 +32,7 @@ export function PluginConnections({ working, run }: { working: boolean; run: Run
         {items.map(item => <div className="ttm-native-connection" key={item.id}>
             <div><strong>{item.label}</strong><small>{item.kinds.map(kind => kindLabels[kind]).join('、')} · {item.model}</small></div>
             <div className="ttm-native-actions"><button type="button" className="ttm-btn-secondary" disabled={working}
-                onClick={() => setForm({ id: item.id, label: item.label, model: item.model, kind: item.kinds[0], baseUrl: item.baseUrl, apiKey: item.apiKey,providerKind:item.providerKind as ConnectionInput['providerKind'],workflowText:item.workflowText,preservePng:item.preservePng,slotOverrides:item.slotOverrides,maxRefImages:item.maxRefImages,supportsComboRef:item.supportsComboRef,backendCapabilities:item.backendCapabilities })}>编辑</button>
+                onClick={() => setForm({ id: item.id, label: item.label, model: item.model, kind: item.kinds[0], baseUrl: item.baseUrl, apiKey: item.apiKey,providerKind:item.providerKind as ConnectionInput['providerKind'],workflowText:item.workflowText,preservePng:item.preservePng,slotOverrides:item.slotOverrides })}>编辑</button>
                 <button type="button" className="ttm-btn-ghost" disabled={working} onClick={() => run(async () => {
                     await removeConnection(item.id); if (form?.id === item.id) setForm(undefined);
                 })}>删除</button></div>
@@ -45,20 +44,6 @@ export function PluginConnections({ working, run }: { working: boolean; run: Run
                     {Object.entries(kindLabels).map(([id, label]) => <option value={id} key={id}>{label}</option>)}</select></label>
                 {form.kind==='image' && <><label className="ttm-native-field">生图协议<select className="ttm-select-input" value={form.providerKind??'openai'} onChange={event=>setForm({...form,providerKind:event.target.value as ConnectionInput['providerKind'],backendCapabilities:undefined})}>{Object.entries({openai:'OpenAI 兼容',moss:'MOSS-Image（OpenMOSS / 硅基流动等）',gemini:'Google Gemini',novelai:'NovelAI Diffusion',comfyui:'ComfyUI 工作流',webui:'SD WebUI / Forge'}).map(([key,title])=><option key={key} value={key}>{title}</option>)}</select></label>
                     {form.providerKind==='comfyui' && <><label>导入 API 工作流<input type="file" accept="application/json,.json" onChange={event=>{const file=event.target.files?.[0];if(file)run(async()=>{if(file.size>512000)throw new Error('工作流过大');change('workflowText',await file.text());});}} /></label><label>工作流 JSON<textarea value={form.workflowText??''} required maxLength={512000} onChange={event=>change('workflowText',event.target.value)}/></label>{parsed && <details><summary>检查和调整槽位</summary>{['prompt','negativePrompt','width','height','seed','charRef','styleRef'].map(slot=><label key={slot}>{slot}<select value={JSON.stringify(form.slotOverrides?.[slot]??parsed!.slots[slot]??null)} onChange={event=>{const overrides={...form.slotOverrides};if(event.target.value==='null')delete overrides[slot];else overrides[slot]=JSON.parse(event.target.value);setForm({...form,slotOverrides:overrides});}}><option value="null">自动识别</option>{Object.entries(parsed!.graph).flatMap(([key,node])=>Object.keys(node.inputs).filter(input=>!Array.isArray(node.inputs[input])).map(input=><option key={`${key}:${input}`} value={JSON.stringify([key,input])}>{key} · {node.class_type} · {input}</option>))}</select></label>)}</details>}</>}
-                    {form.providerKind !== 'novelai' && <SettingHelpField label="联合导演模型补丁" description="通常保留自动识别。中转站使用别名时，可按实际模型手动选择；工作流请选择标签或自然语言。这只影响导演指引，不会修改发给服务商的模型 ID。"><select className="ttm-select-input" value={form.backendCapabilities?.backendProfile ?? form.backendCapabilities?.promptStyle ?? ''} onChange={event => {
-                        const value = event.target.value;
-                        const backendCapabilities = value === 'tag' || value === 'natural' ? {promptStyle:value} as const
-                            : value === 'gpt-image' || value === 'gemini-image' ? {backendProfile:value} as const : undefined;
-                        setForm({...form,backendCapabilities});
-                    }}><option value="">自动识别</option>
-                        {(form.providerKind ?? 'openai') === 'openai' && <option value="gpt-image">GPT Image（B.3）</option>}
-                        {['openai','gemini'].includes(form.providerKind ?? 'openai') && <option value="gemini-image">Nano Banana / Gemini Image（B.4）</option>}
-                        {form.providerKind !== 'gemini' && <><option value="tag">标签（SDXL / Illustrious）</option><option value="natural">自然语言（Flux / Seedream）</option></>}
-                    </select></SettingHelpField>}
-                    {['openai','gemini','novelai'].includes(form.providerKind ?? 'openai') && <>
-                        <SettingHelpField label="联合导演参考图上限" description="填写这条连接一次请求能接收的参考图张数（1–8），不是画面人数。留空不启用按此上限选组合图；填写数值不会提高服务商的实际限制。"><input className="ttm-native-input" type="number" min={1} max={8} step={1} placeholder="未设置" value={form.maxRefImages ?? ''} onChange={event => setForm({...form, maxRefImages:event.target.value ? event.target.valueAsNumber : undefined})} /></SettingHelpField>
-                        <SettingHelpField label="允许组合参考图" check description="仅在这条连接支持多人参考图时开启，并填写参考图上限。组合里的角色必须全部在当前镜头出镜，未匹配时仍按单人参考图处理。"><input type="checkbox" checked={!!form.supportsComboRef} onChange={event => setForm({...form, supportsComboRef:event.target.checked})} /></SettingHelpField>
-                    </>}
                     <label className="ttm-native-field is-wide is-check"><span>保留原始图片，不转换为 WebP</span><input type="checkbox" checked={!!form.preservePng} onChange={event=>setForm({...form,preservePng:event.target.checked})}/></label></>}
                 <label className="ttm-native-field"><span>API 地址</span><input className="ttm-native-input" type="url" required placeholder="https://…/v1" value={form.baseUrl} onChange={e => change('baseUrl', e.currentTarget.value)} /></label>
                 <label className="ttm-native-field"><span>API 密钥</span><input className="ttm-native-input" type="password" autoComplete="new-password" maxLength={4000} value={form.apiKey} onChange={e => change('apiKey', e.currentTarget.value)} /></label>

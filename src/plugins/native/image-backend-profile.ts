@@ -26,4 +26,5 @@ export function profileFor(image?: ModelConnection): Profile | undefined {
     if (image.providerKind === 'gemini' && /image|banana/i.test(model)) return 'gemini-image';
     if (image.providerKind === 'openai' && /nano[-_ ]?banana|gemini.*image/i.test(model)) return 'gemini-image';
     if (image.providerKind === 'openai' && /(?:^|[/:_-])(?:flux(?:[.\d_-]|$)|seedream)/i.test(model)) return 'workflow-natural';
+    if (['comfyui', 'openai'].includes(image.providerKind ?? '') && /(?:^|[/:_-])krea[-_ ]?2(?:[.\d_-]|$)|moodykrea2/i.test(model)) return 'krea2';
 }

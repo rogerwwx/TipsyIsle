@@ -2,7 +2,7 @@ import { CHAT_DOM_WINDOW_STEP, INITIAL_CHAT_DOM_WINDOW, computeChatDomWindow, ne
 import { contentHash } from '../pipeline/content-hash';
 import { createAvatarUrlCache } from './avatar-cache';
 import { storySpeakerName } from '../core/story-identity';
-import { formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
+import { cacheHitRate, metricDetails, outputLabel, formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
 import { appendRuntimeDiagnostic } from './runtime-diagnostics';
 import { copyHelperEntries } from './worldbook-copy';
 import { loadGallery, installGallery, galleryMarkup } from './gallery-runtime';
@@ -3406,11 +3406,12 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
     const existing = element.querySelector(':scope > .compat-msg-metrics') as HTMLElement | null;
     const isUser = node.role === 'user';
     const tokenRaw = isUser ? metrics?.promptTokens : metrics?.outputTokens;
-    const tokenText = formatApproxTokens(tokenRaw);
+    const tokenText = isUser ? formatApproxTokens(tokenRaw) : metrics && outputLabel(metrics);
+    const rate=cacheHitRate(metrics);
     const hasLiveDuration = Boolean(metrics?.isLive && metrics.startedAt !== undefined);
     const durationText = hasLiveDuration ? undefined : formatReplyDuration(metrics?.durationMs, false);
 
-    if (!metrics || (!tokenText && !durationText && !hasLiveDuration)) {
+    if (!metrics || (!tokenText && !durationText && !hasLiveDuration && rate===undefined)) {
         liveMetricTargets.delete(element);
         refreshLiveMetricsTimer();
         existing?.remove();
@@ -3418,11 +3419,11 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
     }
 
     const bar = existing ?? document.createElement('div');
-    let pill = bar.firstElementChild as HTMLElement | null;
+    let pill = bar.querySelector<HTMLElement>('.compat-msg-metrics-pill');
     if (!existing || !pill) {
         bar.replaceChildren();
-        pill = document.createElement('span'); pill.className = 'compat-msg-metrics-pill';
-        bar.append(pill);
+        pill = document.createElement(isUser?'span':'summary'); pill.className = 'compat-msg-metrics-pill';
+        if (isUser) bar.append(pill); else {const details=document.createElement('details');details.append(pill,document.createElement('dl'));bar.append(details);}
         element.append(bar);
     }
     bar.className = `compat-msg-metrics is-${node.role}${hasLiveDuration ? ' is-live' : ''}`;
@@ -3433,12 +3434,12 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
     if (tokenRaw && tokenRaw > 0) {
         titleParts.push(isUser
             ? `本轮向模型共发送约 ${tokenRaw.toLocaleString()} tokens`
-            : `本楼模型输出${metrics.estimatedFallback ? '约 ' : ' '}${tokenRaw.toLocaleString()} tokens`);
+            : `本楼模型输出${metrics.isEstimated===false ? ' ' : '约 '}${tokenRaw.toLocaleString()} tokens`);
     }
     bar.title = titleParts.join(' · ');
 
     const showDuration = hasLiveDuration || !!durationText;
-    const desiredSignature = `${isUser ? 'u' : 'a'}|${hasLiveDuration ? '1' : '0'}|${showDuration ? '1' : '0'}|${tokenText ? '1' : '0'}`;
+    const desiredSignature = `${isUser ? 'u' : 'a'}|${hasLiveDuration ? '1' : '0'}|${showDuration ? '1' : '0'}|${tokenText ? '1' : '0'}|${rate??''}`;
     if (pill.dataset.sig !== desiredSignature) {
         pill.dataset.sig = desiredSignature;
         pill.replaceChildren();
@@ -3467,6 +3468,16 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
         }
     }
 
+    if (rate !== undefined && !pill.querySelector('.compat-cache-rate')) {
+        const badge = document.createElement('span');
+        badge.className = 'compat-cache-rate';
+        badge.dataset.high = String(rate >= 70);
+        badge.textContent = `⚡︎ ${rate}%`;
+        badge.setAttribute('aria-label', `缓存命中 ${rate}%`);
+        pill.append(badge);
+    }
+    const dl=bar.querySelector('dl');
+    if(dl){const rows=metricDetails(metrics), sig=JSON.stringify(rows);if(dl.dataset.sig!==sig){dl.dataset.sig=sig;dl.replaceChildren(...rows.map(([label,value])=>{const row=document.createElement('div'),term=document.createElement('dt'),data=document.createElement('dd');term.textContent=label;data.textContent=value;row.append(term,data);return row;}));}}
     const durationVal = pill.querySelector('.is-duration .compat-msg-metric-val') as HTMLElement | null;
     if (durationVal) {
         if (hasLiveDuration) {

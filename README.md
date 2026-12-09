@@ -12,13 +12,13 @@ We want this to become the place every AIRP player can eventually call home. Som
 
 **A beautiful interface draws you in. Stories, freedom, and a community with room to grow give you reasons to stay.**
 
-**[Download TipsyIsle](https://github.com/Steveaaaaa/TipsyIsle/releases/latest)** · [What's new in 1.2.0](docs/releases/1.2.0.en.md) · [Why try TipsyIsle?](#why-make-the-move) · [Migration guide](docs/MIGRATING_FROM_SILLYTAVERN.md) · [Developer docs](docs/ECOSYSTEM.md)
+**[Download TipsyIsle](https://github.com/Steveaaaaa/TipsyIsle/releases/latest)** · [What's new in 1.3.0](docs/releases/1.3.0.en.md) · [Why try TipsyIsle?](#why-make-the-move) · [Migration guide](docs/MIGRATING_FROM_SILLYTAVERN.md) · [Developer docs](docs/ECOSYSTEM.md)
 
-## New in 1.2.0
+## New in 1.3.0
 
-- **Plugin SDK 1.2 & Lumina Director.** Adds stage, reply media, streaming checkpoint, and image-adapter APIs. The **Lumina Director** visual narrative plugin is distributed separately as a signed installable package.
-- **OpenAI Responses & Gemini streaming.** Native OpenAI Responses API support, improved Gemini streaming/thought-phase framing, SPreset runtime support, and message metrics.
-- **In-flow Shadow DOM compat & Izumi/MVU fixes.** Isolated in-flow Shadow DOM compat films, safer MVU JSONPatch and `WORLD_INFO_ACTIVATED` handling, a dedicated message edit dialog, and mobile UI polish.
+- **Four-tier narrative memory engine & auto-compaction.** Cache-first 75% / 45% dual-watermark archiving, frozen scene arcs & volume summaries, temporal fact ledger, on-demand verbatim recall, standalone old-floor outbound sanitizer, branch/swipe isolation, final hard context guard, and the interactive Memory Ledger.
+- **In-place character upgrades, cache hit metrics & Android background generation.** Re-importing an updated card with the same name preserves chats, branches, swipes, and variables; the message metrics capsule reports actual cache hit rates; smoother mobile long sessions with Android background generation and progress notifications.
+- **Flagship plugin debut: Lumina Director (`浮光`) 2.1.3.** TipsyIsle's first native narrative visual director, shipped as a separately signed `.tipsy-plugin` package (maintained in its own repository; building the host never requires its source). Instead of attaching a random image to a reply, it follows each character's appearance, wardrobe, props, and the pacing of a scene to place coherent shots inside the story. Highlights include Story Co-Director (Experimental), which decides what deserves a shot within the same completion request; a Wardrobe Log that keeps outfits and held items continuous; unified solo and group reference management; the Filmstrip Workbench and Darkroom; and support for NovelAI V4.5 / V5, GPT Image, Gemini / Nano Banana, MOSS-Image, ComfyUI, and SD WebUI / Forge. Import the package in Plugin Manager, authorize an image connection, and it is ready to use.
 
 ## Why make the move?
 
@@ -39,6 +39,14 @@ Windows and Android each have a standalone Tauri app. The phone app includes loc
 Pair your devices on the same local network to sync character cards, worldbooks, presets, personas, and story progress. Changes save to the current device first and sync when idle; you can also sync immediately before switching devices. If you continue the same save separately on both devices, both versions of your progress are preserved when they reconnect. Conflicting worldbook edits can be reviewed side by side.
 
 **A different screen. The same world waiting for you.** Configure model connections and API keys separately on each device; see the [connection guide](docs/MIGRATING_FROM_SILLYTAVERN.md#connect-models-and-switch-devices) for supported protocols.
+
+### A long story that remembers
+
+When a story runs hundreds of messages, the risk is not only that the model forgets—it is that it remembers wrongly. TipsyIsle splits long-story memory into four layers: scene arcs frozen by complete scene, a temporal ledger of what changed, verbatim pages pulled in only when an old clue resurfaces, and volume summaries for very long saves.
+
+The conversation grows naturally with a stable prefix. Only when history and archives reach **75%** of the available budget does TipsyIsle archive complete scenes in order, aiming to return near **45%**. That keeps prompt caching useful without rewriting old summaries every few turns. Archiving is off by default; choose a summary connection under Settings → Story Runtime → Scene Archiving to enable it, and no extra model calls happen until you do.
+
+Open Story Sessions → Memory Ledger to see estimated usage, the unarchived backlog, chapter quotes, and open facts. Archive manually, pin what matters, or invalidate and rebuild from a chosen chapter. Switching branches, swiping, or editing an archived floor rolls back to the last valid archive, so two routes never share memories by accident.
 
 ### Keep the ending you love. Discover the one you never chose.
 
@@ -100,7 +108,7 @@ Card and preset authors can start with familiar formats and compatibility featur
 | Images, speech, embeddings, and assistance from multiple models | Use player-authorized model connections and manage asynchronous tasks, media, and text / vector indexes. |
 | Plugins with their own interfaces and ways to work together | Register commands in the composer, on messages, or in the app menu; use dialogs, sidebars, or full-screen views; collaborate through versioned plugin services. |
 
-These are **APIs you can use to build those experiences**. The repository includes [Story Journal](examples/plugins/story-journal) and [Action Options](examples/plugins/action-options) as starting points. Building TipsyIsle does not require the separate Lumina Director repository.
+These are **APIs you can use to build those experiences**. The repository includes [Story Journal](examples/plugins/story-journal) and [Action Options](examples/plugins/action-options) as starting points. Lumina Director itself is built on the same public plugin SDK, and building TipsyIsle does not require its separate repository.
 
 ### A new, independent architecture designed for AIRP
 

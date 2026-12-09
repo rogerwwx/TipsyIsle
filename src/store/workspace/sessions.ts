@@ -141,8 +141,8 @@ export async function importHelperChat(content: string): Promise<string> {
     return id;
 }
 
-export function storySaveAvailable() {
-    if (branchBusy() || characterSwitchJob) throw new Error('请等待本轮生成或会话切换结束后再操作。');
+export function storySaveAvailable(internal = false) {
+    if (branchBusy(internal) || characterSwitchJob) throw new Error('请等待本轮生成或会话切换结束后再操作。');
 }
 
 function tavernArchive(data: Extract<StoryImport, { kind: 'tavern' }>, card: NormalizedCharacterCard): ArchivedChat {

@@ -1,4 +1,5 @@
 import type { StreamCompletionRequest } from './platform-bridge';
+import { providerUsage } from './provider-usage.mjs';
 import { platformFetch } from './native-runtime';
 import { excludeRequestFields } from './request-fields';
 
@@ -104,7 +105,7 @@ export function requestOpenAiResponsesCompletion(request: StreamCompletionReques
             ...request.includeHeaders,
         },
         body: JSON.stringify(body),
-    });
+    }, false, true, request.prepareAndroidDraft);
 }
 
 function extractMessageText(item: any): string {
@@ -121,6 +122,7 @@ function extractReasoningText(item: any): string {
 
 /** Adapts OpenAI Responses SSE events and JSON responses into Chat Completions shape. */
 export function openAiResponsesReplyAdapter() {
+    const captureUsage = providerUsage('openai-responses');
     let sawTextDelta = false;
     let sawReasoningDelta = false;
     let nextToolIndex = 0;
@@ -166,7 +168,7 @@ export function openAiResponsesReplyAdapter() {
                 }));
             const finish_reason = packet?.status === 'incomplete' && packet?.incomplete_details?.reason === 'max_output_tokens'
                 ? 'length'
-                : 'stop';
+                : packet?.incomplete_details?.reason === 'content_filter' || output.some((item:any)=>Array.isArray(item.content) && item.content.some((part:any)=>part.type==='refusal')) ? 'content_filter' : 'stop';
             return {
                 choices: [{
                     index: 0,
@@ -177,7 +179,7 @@ export function openAiResponsesReplyAdapter() {
                         ...(tool_calls.length ? { tool_calls } : {}),
                     },
                 }],
-                ...(packet?.usage ? { usage: { prompt_tokens: packet.usage.input_tokens, completion_tokens: packet.usage.output_tokens } } : {}),
+                ...(packet?.usage ? { usage: captureUsage(packet) } : {}),
             };
         }
 
@@ -258,7 +260,7 @@ export function openAiResponsesReplyAdapter() {
             }
             case 'response.completed':
             case 'response.incomplete': {
-                const responseUsage = packet.response?.usage ?? packet.usage;
+                const responseUsage = captureUsage(packet);
                 return {
                     choices: [{
                         index: 0,
@@ -267,7 +269,7 @@ export function openAiResponsesReplyAdapter() {
                             : 'stop',
                         delta: {},
                     }],
-                    ...(responseUsage ? { usage: { prompt_tokens: responseUsage.input_tokens, completion_tokens: responseUsage.output_tokens } } : {}),
+                    ...(responseUsage ? { usage: responseUsage } : {}),
                 };
             }
             default:

@@ -54,10 +54,19 @@ export function validateManifestRelationships(manifest) {
         if (!manifest.settings?.some(field=>field.id===modeSetting && field.type==='select' && field.options?.some(option=>option.value===modeValue)) || enabledSetting && !manifest.settings.some(field=>field.id===enabledSetting && field.type==='boolean')) throw new Error('回复附件需要有效的启用设置');
     }
     for (const permission of ['ui.surface','storage.device','media.manage']) need(manifest.personaImage, permission);
+    for (const permission of ['ui.surface','media.manage','assets.read','story.read','storage.reply','storage.route']) need(manifest.mediaLabels, permission);
+    need(manifest.mediaLabels,'story.history');
+    for (const action of manifest.headerActions ?? []) {
+        need(true,'ui.panel');
+        if (action.tab ? !manifest.filmStudio : !manifest.commands?.some(command => command.id === action.command && command.location === 'workspace')) throw Error('顶栏入口缺少对应的工作台或面板命令');
+    }
+    if(manifest.filmStudio){for(const permission of ['ui.panel','ui.surface','media.manage','story.history'])need(true,permission);
+        for(const [field,location] of Object.entries({floor:'message',archive:'workspace',combos:'workspace',...(manifest.filmStudio.wardrobe && {wardrobe:'workspace'}),export:'composer',binding:'message',prompt:'message'}))if(!manifest.commands?.some(command=>command.id===manifest.filmStudio[field] && command.location===location))throw Error(`胶片工作台缺少命令：${field}`);}
     for (const permission of ['ui.panel','index.manage','story.history','story.read','storage.reply','assets.read']) need(manifest.referenceIndex, permission);
     if (manifest.referenceIndex?.commands.some(id => !manifest.commands?.some(command => command.id === id))) throw new Error('参考索引需要声明对应面板命令');
     if (manifest.referenceIndex?.partitionSetting && !manifest.settings?.some(field => field.id === manifest.referenceIndex.partitionSetting)) throw new Error('索引分区设置不存在');
     need(manifest.pipeline?.length, 'generation.pipeline');
+    need(manifest.pipeline?.includes('memoryRecall'), 'story.read');
     need(manifest.indexes?.length, 'index.manage');
     need(manifest.databases?.length || manifest.permissions.includes('tdb.write'), 'tdb.read');
     need(manifest.permissions.includes('tdb.nativeHook'), 'tdb.write');

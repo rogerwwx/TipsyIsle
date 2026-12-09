@@ -53,7 +53,9 @@ export function formatPresetMessages(messages: AssembledPromptMessage[], preset:
     const result: AssembledPromptMessage[] = [];
     for (const message of formatted) {
         const previous = result.at(-1);
-        if (message.role === 'system' && previous?.role === 'system') {
+        if (message.role === 'system' && previous?.role === 'system' && !message.name && !previous.name
+            && !/^(scene|ledger):/.test(message.sourceId) && !/^(scene|ledger):/.test(previous.sourceId)) {
+            if (previous.sourceId !== message.sourceId || message.budgetProtected) previous.budgetProtected = true;
             previous.content += `\n\n${message.content}`;
             previous.tokens += message.tokens;
             if (message.images?.length) previous.images = [...previous.images ?? [], ...message.images];

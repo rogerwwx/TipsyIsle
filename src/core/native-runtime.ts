@@ -54,11 +54,12 @@ export function initializeNativeRuntime(): Promise<void> {
         .catch(error => { initialization = undefined; throw error; });
 }
 /** Keep the existing streaming parser and cancellation semantics across platforms. */
-export async function platformFetch(input: string, init?: RequestInit, requestLocalAccess = false): Promise<Response> {
+export async function platformFetch(input: string, init?: RequestInit, requestLocalAccess = false, modelStream = false, prepareDraft?: import('./android-generation').PrepareDraft): Promise<Response> {
     if (!isNativeRuntime()) return fetch(input, init);
     init?.signal?.throwIfAborted();
     if (isLocalNetworkAddress(input)) await requireLocalNetwork(requestLocalAccess);
     init?.signal?.throwIfAborted();
+    if (modelStream && init && /Android/i.test(navigator.userAgent)) return (await import('./android-generation')).bufferedModelFetch(input, init, prepareDraft);
     const native = await import('@tauri-apps/plugin-http');
     return native.fetch(input, init);
 }

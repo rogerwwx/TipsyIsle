@@ -18,8 +18,10 @@ async function loadImport(t) {
             export { hostMessageHidden, messageExtra } from './src/compatibility/chat-message-codec';
             export { baibaiLeaf, pruneBaibaiSummaries } from './src/compatibility/baibai-route';
             export { loadChatArchive } from './src/store/chat-archives';
+            export { normalizeCharacterCard } from './src/pipeline/normalizer';
+            export { platformStorage } from './src/core/platform-bridge';
             export { withSwipe } from './src/store/chat-tree';
-            export { importStorySave, readNativeChat, restoreArchivedChat, startNewChat, workspaceStore } from './src/store/workspace-store';
+            export { importAssetFile, importStoryCharacter, importStorySave, readNativeChat, restoreArchivedChat, startNewChat, workspaceStore } from './src/store/workspace-store';
         ` },
         bundle: true, write: false, format: 'esm', platform: 'node', packages: 'external',
         plugins: [{ name: 'stub-raw-imports', setup(builder) {
@@ -32,6 +34,73 @@ async function loadImport(t) {
 }
 
 const tavernFile = (...rows) => new File([rows.map(row => JSON.stringify(row)).join('\r\n')], 'story.jsonl');
+
+test('same-name character import replaces the existing card and saved branch snapshots without recreating the story', async t => {
+    const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() });
+    Object.defineProperty(globalThis, 'document', { configurable: true, value: Object.assign(new EventTarget(), { hidden: false }) });
+    t.after(() => {
+        if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else delete globalThis.window;
+        if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else delete globalThis.document;
+    });
+    const api = await loadImport(t);
+    const storage = new Map();
+    t.mock.method(api.platformStorage, 'loadSnapshot', async (key, fallback) => storage.has(key) ? structuredClone(storage.get(key)) : fallback);
+    let failSave = false;
+    t.mock.method(api.platformStorage, 'saveSnapshots', async writes => {
+        if (failSave) throw new Error('disk full');
+        for (const [key,value] of Object.entries(writes)) storage.set(key, structuredClone(value));
+    });
+    const oldWorker = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+    Object.defineProperty(globalThis, 'Worker', { configurable: true, value: class {
+        async postMessage({file,png}) {
+            const card = api.normalizeCharacterCard(JSON.parse(await file.text()));
+            if (png) card.avatar = 'data:image/png;base64,new';
+            this.onmessage({data:{card}});
+        }
+        terminate() {}
+    } });
+    t.after(() => oldWorker ? Object.defineProperty(globalThis, 'Worker', oldWorker) : delete globalThis.Worker);
+    api.setStoryRuntimeLoading(false);
+    const old = api.normalizeCharacterCard({id:'old-card',name:'Harbor',avatar:'old.png',description:'Old version',character_book:{name:'Harbor book',entries:[]}});
+    const other = api.normalizeCharacterCard({id:'other',name:'Other'});
+    const bookId = old.embeddedLorebook.id;
+    const binding = {primary:'Harbor book',additional:[]};
+    const continuation = {portable:true,character:old,characterBinding:binding,worldbooks:[old.embeddedLorebook],activeLorebookIds:[bookId],variables:{global:{},chat:{story:{keys:1}},message:{leaf:{count:2}}},extensions:{},userName:'Player',activePersonaId:null,activePresetId:''};
+    const leaf = {id:'leaf',content:'Keep this floor',swipes:['Keep this floor','Other take'],activeSwipeIndex:1,
+        branchStates:{swipe:{continuation}},branchBases:{swipe:{continuation}},nativePluginReplies:{swipe:{plugin:{marker:true}}}};
+    const archive = {id:'archive',characterId:old.id,messages:[leaf],continuation,activeLeafId:leaf.id,timedStates:{}};
+    storage.set('chat_archive_index',[{id:'archive',characterId:old.id,characterName:old.name},{id:'other-chat',characterId:other.id}]);
+    storage.set('chat_archive:archive',archive);
+    api.workspaceStore.setState({characters:[old,other],lorebooks:[old.embeddedLorebook],activeCharacterId:old.id,activeChatId:'story',storyCharacter:old,
+        storyCharacterBinding:binding,storyWorldbooks:[old.embeddedLorebook],messages:[leaf],activeLeafId:leaf.id,portableStory:true});
+    const cardFile = (description,name='harbor') => new File([JSON.stringify({id:'incoming',name,description,character_version:'2',character_book:{name:'Harbor book',entries:[{uid:1,content:'new lore'}]}})],'card.json');
+    failSave = true;
+    await assert.rejects(api.importAssetFile(cardFile('Failed upgrade')), /disk full/);
+    assert.equal(api.workspaceStore.getState().characters[0].description,'Old version');
+    assert.equal(storage.get('chat_archive:archive').continuation.character.description,'Old version');
+    failSave = false;
+    assert.match(await api.importAssetFile(cardFile('New version')), /已更新同名角色卡/);
+    const updated = api.workspaceStore.getState();
+    assert.deepEqual(updated.characters.map(card=>card.id),['old-card','other']);
+    assert.equal(updated.storyCharacter.characterVersion,'2');
+    assert.equal(updated.storyCharacter.avatar,'old.png');
+    assert.equal(updated.messages[0].id,leaf.id);
+    assert.equal(updated.messages[0].activeSwipeIndex,1);
+    assert.deepEqual(updated.messages[0].nativePluginReplies,leaf.nativePluginReplies);
+    assert.deepEqual(updated.messages[0].branchBases.swipe.continuation.variables,continuation.variables);
+    assert.equal(updated.messages[0].branchStates.swipe.continuation.character.description,'New version');
+    assert.equal(updated.storyWorldbooks[0].id,bookId);
+    assert.equal(updated.storyWorldbooks[0].entries[0].content,'new lore');
+    assert.equal((await api.loadChatArchive('archive')).continuation.character.description,'New version');
+    assert.equal((await api.loadChatArchive('archive')).messages[0].branchBases.swipe.continuation.character.description,'New version');
+    const png = new File([await cardFile('PNG upgrade').text()],'card.png',{type:'image/png'});
+    assert.equal(await api.importStoryCharacter(png),'old-card');
+    assert.equal(api.workspaceStore.getState().storyCharacter.avatar,'data:image/png;base64,new');
+    assert.equal((await api.loadChatArchive('archive')).continuation.character.description,'PNG upgrade');
+    await new Promise(resolve=>setTimeout(resolve,60));
+});
 
 test('SillyTavern story import restores BaiBaiBook memory without making hidden floors permanent', async t => {
     const storage = new Map();

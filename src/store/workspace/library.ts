@@ -118,7 +118,7 @@ export function classifyLibraryJson(raw: unknown) {
     return { kind: 'character' } as const;
 }
 
-const assetNameKey = (name: string) => name.trim().normalize('NFC').toLocaleLowerCase();
+export const assetNameKey = (name: string) => name.trim().normalize('NFC').toLocaleLowerCase();
 
 export function assertNewAsset(kind: string, asset: { id: string; name: string }, existing: Array<{ id: string; name: string }>): void {
     if (existing.some(item => assetNameKey(item.name) === assetNameKey(asset.name)))

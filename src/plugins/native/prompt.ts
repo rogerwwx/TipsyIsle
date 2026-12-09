@@ -35,6 +35,7 @@ export async function applyNativeContributions(result: AssembledPromptResult, in
         reportPlugin(item.id, '生成补充', 'ok', item.elapsed, `已使用 ${tokens} Token`);
     }
     if (!messages.length) return outgoing;
+    if (input.sceneMemory?.arcs.length || input.sceneMemory?.volumes?.length || input.sceneMemory?.facts?.length) return [...outgoing, ...messages];
     const at = outgoing.findIndex(message => message.role !== 'system');
     const index = at < 0 ? outgoing.length : at;
     return [...outgoing.slice(0, index), ...messages, ...outgoing.slice(index)];

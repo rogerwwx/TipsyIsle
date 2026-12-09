@@ -222,7 +222,7 @@ describe('Gemini native direct adapter (src/core/gemini-completion.ts)', () => {
         expect(sentBody?.systemInstruction).toBeUndefined();
         expect(sentBody?.safetySettings).toEqual(customSafety);
         expect(sentBody?.contents).toEqual([
-            { role: 'user', parts: [{ text: 'Top system' }, { text: 'Hello' }, { text: 'Prefill' }] },
+            { role: 'user', parts: [{ text: 'Top system\n\nHello\n\nPrefill' }] },
         ]);
     });
 });

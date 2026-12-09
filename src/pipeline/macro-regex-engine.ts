@@ -236,6 +236,10 @@ const compiledRegexes = new Map<string, RegExp>();
 export function orderedRegexScripts(global: RegexScriptRule[] = [], preset: RegexScriptRule[] = [], character: RegexScriptRule[] = []): RegexScriptRule[] {
     return [...global, ...preset, ...character];
 }
+
+export function applySendingRegex(text: string, rules: RegexScriptRule[], role: 'assistant'|'user'|'system', depth: number, macroContext: MacroContext) {
+    return applyRegexScripts(text,rules,{stage:'prompt',isPrompt:true,isMarkdown:false,role,depth,macroContext});
+}
 function compiledRegex(pattern: string): RegExp {
     let regex = compiledRegexes.get(pattern);
     if (!regex) {

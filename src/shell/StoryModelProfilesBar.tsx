@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { defaultConnectionLimit } from '../pipeline/context-budget';
 import {
     PROFILE_OWNED_SETTING_KEYS,
     defaultParametersForSource,
@@ -101,6 +102,8 @@ export function StoryModelProfilesBar() {
                 'api.custom_url': defaults.baseUrl,
                 'api.key': '',
                 'api.model': defaults.model,
+                'api.context_window': defaultConnectionLimit,
+                'api.max_output_tokens': 0,
                 'sampler.reasoning_effort': defaults.reasoningEffort,
                 'sampler.prompt_post_processing': defaults.promptPostProcessing,
                 'sampler.use_sysprompt': defaults.useSystemPrompt,

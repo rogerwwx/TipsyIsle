@@ -733,6 +733,31 @@ test('story generation keeps the reply and preceding variables when a later JSON
     await mod.generationState(received.id).completion;
 });
 
+test('prompt output sorts worldbook buckets independently from selection and keeps example turns in their slot', async () => {
+    const { mod, cleanup } = await loadTestBundle();
+    try {
+        const slot = (identifier, content = '') => ({ identifier, name: identifier, role: 'system', content });
+        const entry = (uid, position, order) => ({ uid, comment: uid, position, order, keys: [], secondaryKeys: [], constant: true, content: uid });
+        const character = { id: 'c', name: 'Partner', mesExample: '<START>\n{{user}}: Hello\n{{char}}: Put it here.\nOn the table.' };
+        const input = {
+            character, userName: 'Player', messages: [], tokenizer: 'estimate', maxContextTokens: 4096, maxResponseTokens: 64,
+            preset: { id: 'p', rawData: { new_example_chat_prompt: '[Example]' }, promptSlots: [slot('set', '{{setvar::switch::yes}}'),
+                slot('worldInfoBefore'), slot('chatHistory'), slot('worldInfoAfter'), slot('dialogueExamples'), slot('tail', 'Tail')] },
+            lorebooks: [{ id: 'book', name: 'book', entries: [entry('first', 'before_char', 10), entry('second', 'before_char', 20),
+                entry('third', 'after_char', 30), entry('fourth', 'after_char', 40)] }],
+        };
+        const result = await mod.assemblePromptPipeline(input);
+        assert.deepEqual(result.activatedLorebookEntries.map(row => row.uid), ['fourth', 'third', 'second', 'first']);
+        assert.deepEqual(result.messages.map(row => [row.content, row.name]), [['first', undefined], ['second', undefined],
+            ['third', undefined], ['fourth', undefined], ['[Example]', undefined], ['Hello', 'example_user'],
+            ['Put it here.\nOn the table.', 'example_assistant'], ['Tail', undefined]]);
+        assert.deepEqual(result.emptyPromptSlots, [{ name: 'set', reason: 'expanded-empty' }]);
+        const tight = await mod.assemblePromptPipeline({ ...input, character: { ...character, mesExample: `${character.mesExample}${'x'.repeat(4096)}` } });
+        assert.deepEqual(tight.messages.map(row => row.content), ['first', 'second', 'third', 'fourth', 'Tail']);
+        assert.ok(tight.emptyPromptSlots.some(slot => slot.reason === 'budget'));
+    } finally { await cleanup(); }
+});
+
 test('assemblePromptPipeline syncs in-place advice transfer after WORLD_INFO_ACTIVATED while preserving pre-transfer scan hits', async () => {
     installMemoryLocalStorage();
     const { mod, cleanup } = await loadTestBundle();

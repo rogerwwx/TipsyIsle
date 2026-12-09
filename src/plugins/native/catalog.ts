@@ -70,14 +70,21 @@ export function assertPluginActive(plugin: InstalledPlugin) {
     if (current?.digest !== plugin.digest || !canRun(current)) throw new PluginApiError('PLUGIN_INACTIVE', '插件已停用或更新，请重新打开操作');
 }
 
-export function bindPluginTask(plugin: InstalledPlugin, timeout: number, external?: AbortSignal) {
+export function bindPluginTask(plugin: InstalledPlugin, timeout: number, external?: AbortSignal, countActiveTime = false) {
     const id = plugin.manifest.id;
     assertPluginActive(plugin);
     const controller = new AbortController();
     const tasks = running.get(id) ?? new Set(); running.set(id, tasks); tasks.add(controller);
     const abort = () => controller.abort(external?.reason);
     if (external?.aborted) abort(); else external?.addEventListener('abort', abort, { once: true });
-    const timer = setTimeout(() => controller.abort(new Error('插件操作超时，已跳过')), timeout);
+    const expire = () => controller.abort(new Error('插件操作超时，已跳过'));
+    let tick = performance.now(), remaining = timeout;
+    const timer = countActiveTime ? setInterval(() => {
+        const now = performance.now();
+        remaining -= Math.min(now - tick, 2000);
+        tick = now;
+        if (remaining <= 0) expire();
+    }, 1000) : setTimeout(expire, timeout);
     return { signal: controller.signal, close() {
         clearTimeout(timer); external?.removeEventListener('abort', abort); tasks.delete(controller);
         if (!tasks.size && running.get(id) === tasks) running.delete(id);
@@ -173,7 +180,7 @@ export function reviewPlugin(pkg: PluginPackage): InstallReview {
 async function verifyPlugin(pkg: PluginPackage) {
     const { commands, events, generation, pipeline, tools, provides } = pkg.manifest;
     await callVm({ mode: 'verify', code: pkg.code, input: { commands: (commands ?? []).map(command => command.id), events: events ?? [], generation: generation === true,
-        pipeline: pipeline ?? [], tools: (tools ?? []).map(tool => tool.id), services: provides ?? [], personaImage:!!pkg.manifest.personaImage, indexReferences:!!pkg.manifest.referenceIndex } },
+        pipeline: pipeline ?? [], tools: (tools ?? []).map(tool => tool.id), services: provides ?? [], personaImage:!!pkg.manifest.personaImage, indexReferences:!!pkg.manifest.referenceIndex, mediaLabels:!!pkg.manifest.mediaLabels } },
         AbortSignal.timeout(vmLimits.commandWall));
     if (pkg.migration) await callVm({ mode: 'verify', code: pkg.migration, input: { migration: true } }, AbortSignal.timeout(vmLimits.commandWall));
     if (pkg.attachment) await callVm({mode:'verify',code:pkg.attachment,input:{attachment:true}},AbortSignal.timeout(vmLimits.commandWall));

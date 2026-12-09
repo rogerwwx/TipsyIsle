@@ -3,23 +3,57 @@ import type { ModelConnection, ModelKind } from '../../../packages/plugin-sdk/in
 import { detectRuntimeFlavor, platformStorage, type StreamCompletionRequest } from '../../core/platform-bridge';
 import { resolveMvuConnection } from '../../compatibility/mvu-connection';
 import { getSchemaValues } from '../../registry/schema-registry';
+import { effectiveContextLimit } from '../../pipeline/context-budget';
 import { enqueuePersistentOperation } from '../../store/persistence';
 import { createReactiveStore } from '../../store/reactive-store';
 import { PluginApiError } from './errors';
 import { imageProtocol, isNovelAiV5, isNovelAiV5Medium, supportsGroupReferences, workflow } from './image-protocol';
 import { profileFor } from './image-backend-profile';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
 
 const key = 'native_plugin_model_connections';
-export interface Connection extends ModelConnection { baseUrl: string; apiKey: string; source: string; workflowText?:string; slotOverrides?:Record<string,[string,string]>; preservePng?:boolean; provider?: StreamCompletionRequest['provider']; headers?: Record<string, string> }
+export interface Connection extends ModelConnection { contextWindow?: number; baseUrl: string; apiKey: string; source: string; workflowText?:string; slotOverrides?:Record<string,[string,string]>; preservePng?:boolean; provider?: StreamCompletionRequest['provider']; headers?: Record<string, string> }
 const modelKind = z.enum(['chat', 'image', 'speech', 'embedding']);
 const customSchema = z.strictObject({ label: z.string().trim().min(1).max(80), model: z.string().trim().min(1).max(300),
-    backendCapabilities:z.strictObject({promptStyle:z.enum(['tag','natural']).optional(), backendProfile:z.enum(['nai45','nai5','nai5-medium','gpt-image','gemini-image','workflow-tag','workflow-natural']).optional()}).optional(),
+    backendCapabilities:z.strictObject({promptStyle:z.enum(['tag','natural']).optional(), backendProfile:z.enum(['nai45','nai5','nai5-medium','gpt-image','gemini-image','krea2','workflow-tag','workflow-natural']).optional()}).optional(),
     baseUrl: z.url(), apiKey: z.string().max(4000), kind: modelKind, providerKind:z.enum(['openai','moss','gemini','novelai','comfyui','webui']).optional(), maxRefImages:z.number().int().min(1).max(8).optional(), supportsComboRef:z.boolean().optional(), preservePng:z.boolean().optional(), workflowText:z.string().max(512000).optional(),slotOverrides:z.partialRecord(z.enum(['prompt','negativePrompt','seed','width','height','charRef','styleRef']),z.tuple([z.string(),z.string()])).optional() });
 export type ConnectionInput = z.infer<typeof customSchema>;
-export const connectionStore = createReactiveStore<{ items: Connection[] }>(() => ({ items: [] }));
+type Policy = Pick<ConnectionInput,'backendCapabilities'|'maxRefImages'|'supportsComboRef'>;
+type Policies = { preferred?: string; nsfwPreferred?: string; byId: Record<string,Policy> };
+const policyKey = 'lumina_connection_policies_v1';
+export const connectionStore = createReactiveStore<{ items: Connection[]; policies: Policies }>(() => ({ items: [], policies:{byId:{}} }));
 let loading: Promise<void> | undefined;
 export function loadConnections() {
-    return loading ??= platformStorage.loadSnapshot<Connection[]>(key, []).then(items => connectionStore.setState({ items })).catch(error => { loading = undefined; throw error; });
+    return loading ??= Promise.all([platformStorage.loadSnapshot<Connection[]>(key, []), platformStorage.loadSnapshot<Policies>(policyKey,{byId:{}})]).then(async ([rows, existing]) => {
+        const policies = {...existing, byId:{...existing.byId}};
+        const items = rows.map(row => {
+            if (!['backendCapabilities','maxRefImages','supportsComboRef'].some(field=>Object.hasOwn(row,field))) return row;
+            const {backendCapabilities,maxRefImages,supportsComboRef,...clean} = row;
+            policies.byId[row.id] ??= {backendCapabilities,maxRefImages,supportsComboRef};
+            return clean;
+        });
+        if (items.some((item,index)=>item!==rows[index])) await platformStorage.saveSnapshots({[key]:items,[policyKey]:policies},false);
+        connectionStore.setState({items,policies});
+    }).catch(error => { loading = undefined; throw error; });
+}
+export function saveDirectorPolicy(id:string, patch:Policy, preferred=false) {
+    return enqueuePersistentOperation(async()=>{
+        await loadConnections();
+        const state=connectionStore.getState();
+        if (!state.items.some(item=>item.id===id && item.kinds.includes('image'))) throw Error('图片连接已移除');
+        const valid=customSchema.pick({backendCapabilities:true,maxRefImages:true,supportsComboRef:true}).parse(patch);
+        const policies={...state.policies,...(preferred && {preferred:id}),byId:{...state.policies.byId,[id]:{...state.policies.byId[id],...valid}}};
+        await platformStorage.saveSnapshots({[policyKey]:policies},false); connectionStore.setState({policies});
+    });
+}
+export function saveDirectorNsfwConnection(id:string|null) {
+    return enqueuePersistentOperation(async()=>{
+        await loadConnections();
+        const state=connectionStore.getState();
+        if (id!==null && !state.items.some(item=>item.id===id && item.kinds.includes('image'))) throw Error('图片连接已移除');
+        const policies={...state.policies,nsfwPreferred:id??undefined};
+        await platformStorage.saveSnapshots({[policyKey]:policies},false); connectionStore.setState({policies});
+    });
 }
 export function httpEndpoint(value: string) {
     let url: URL;
@@ -29,7 +63,7 @@ export function httpEndpoint(value: string) {
 }
 function novelAiV5Capabilities(model: string): NonNullable<ModelConnection['imageCapabilities']> {
     const capabilities: NonNullable<ModelConnection['imageCapabilities']> = ['aspectRatio', 'characterReference', 'seed', 'spatialActors'];
-    if (!isNovelAiV5Medium(model)) capabilities.push('negativePrompt');
+    if (!isNovelAiV5Medium(model)) capabilities.push('negativePrompt', 'styleReference');
     return capabilities;
 }
 export const connectionSummary = ({ id, label, model, kinds, providerKind, imageCapabilities, backendCapabilities, workflowProfiles, maxRefImages, supportsComboRef, baseUrl }: Connection,inferProfile=true): ModelConnection => {
@@ -63,14 +97,20 @@ export function saveConnection(input: ConnectionInput, id?: string) {
             if(entry.providerKind==='comfyui') { const {graph,slots}=workflow(config.workflowText ?? '');for(const [slot,edge] of Object.entries(config.slotOverrides ?? {})){if(!edge || !Object.hasOwn(graph[edge[0]]?.inputs ?? {},edge[1]))throw new Error('无效的工作流槽位');slots[slot]=edge;}entry.workflowProfiles=[{id:'default',label:entry.label,slots:Object.keys(slots)}];entry.imageCapabilities.push('workflowSlots'); }
         }
         const items = [...connectionStore.getState().items.filter(item => item.id !== entry.id), entry];
-        await platformStorage.saveSnapshots({ [key]: items }, false); connectionStore.setState({ items });
+        const {backendCapabilities,maxRefImages,supportsComboRef,...clean}=entry;
+        items[items.length-1]=clean;
+        const policies=connectionStore.getState().policies;
+        const next=backendCapabilities!==undefined || maxRefImages!==undefined || supportsComboRef!==undefined ? {...policies,byId:{...policies.byId,[entry.id]:{backendCapabilities,maxRefImages,supportsComboRef}}} : policies;
+        await platformStorage.saveSnapshots({ [key]: items,[policyKey]:next }, false); connectionStore.setState({ items,policies:next });
     });
 }
 export function removeConnection(id: string) {
     return enqueuePersistentOperation(async () => {
         await loadConnections();
         const items = connectionStore.getState().items.filter(c => c.id !== id);
-        await platformStorage.saveSnapshots({ [key]: items }, false); connectionStore.setState({ items });
+        const prev=connectionStore.getState().policies, byId={...prev.byId}; delete byId[id];
+        const policies={preferred:prev.preferred===id?undefined:prev.preferred,nsfwPreferred:prev.nsfwPreferred===id?undefined:prev.nsfwPreferred,byId};
+        await platformStorage.saveSnapshots({ [key]: items,[policyKey]:policies }, false); connectionStore.setState({ items,policies });
     });
 }
 const fromMvu = (id: string, label: string, settings: Record<string, unknown>): Connection | undefined => {
@@ -85,7 +125,7 @@ async function availableConnections(): Promise<Connection[]> {
     const s = getSchemaValues(), value = (key: string) => String(s[key] ?? '').trim();
     const items = [...connectionStore.getState().items];
     if (value('api.custom_url') && value('api.model')) items.push({ id: 'current-chat', label: '当前聊天连接', model: value('api.model'), kinds: ['chat'],
-        baseUrl: value('api.custom_url'), apiKey: value('api.key'), source: value('api.chat_completion_source') || 'openai' });
+        contextWindow: effectiveContextLimit(s), baseUrl: value('api.custom_url'), apiKey: value('api.key'), source: value('api.chat_completion_source') || 'openai' });
     if (value('vectors.url') && value('vectors.model')) items.push({ id: 'worldbook-embedding', label: '世界书嵌入连接', model: value('vectors.model'), kinds: ['embedding'],
         baseUrl: value('vectors.url'), apiKey: value('vectors.key'), source: 'openai' });
     const live = fromMvu('current-mvu', '当前 MVU 连接', s); if (live) items.push(live);
@@ -99,10 +139,19 @@ async function availableConnections(): Promise<Connection[]> {
     const flavor = await detectRuntimeFlavor();
     return items.filter(item => flavor === 'local-gateway' || flavor==='tauri-native' && !item.provider && ['makersuite','gemini','anthropic','claude','openai-responses'].includes(item.source) || !item.provider && !['claude', 'anthropic', 'makersuite', 'gemini', 'vertexai', 'openai-responses'].includes(item.source));
 }
-export async function connectionChoices(inferProfile=true) { return (await availableConnections()).map(connection=>connectionSummary(connection,inferProfile)); }
-export async function authorizedConnection(id: string, kind: ModelKind, grants: string[]) {
+function effective(connection:Connection,pluginId?:string):Connection {return pluginId===LUMINA_PLUGIN_ID ? {...connection,...connectionStore.getState().policies.byId[connection.id]} : connection;}
+export async function connectionChoices(inferProfile=true,pluginId?:string) {
+    const available=await availableConnections();
+    const {preferred,nsfwPreferred}=connectionStore.getState().policies;
+    const items=available.map(connection=>{
+        const summary=connectionSummary(effective(connection,pluginId),inferProfile);
+        return pluginId===LUMINA_PLUGIN_ID && connection.id===nsfwPreferred?{...summary,nsfwPreferred:true}:summary;
+    });
+    return pluginId===LUMINA_PLUGIN_ID ? items.sort((left,right)=>Number(right.id===preferred)-Number(left.id===preferred)) : items;
+}
+export async function authorizedConnection(id: string, kind: ModelKind, grants: string[],pluginId?:string) {
     if (!grants.includes(id)) throw new PluginApiError('PERMISSION_DENIED', '请在插件权限中选择允许使用的模型连接');
     const connection = (await availableConnections()).find(item => item.id === id && item.kinds.includes(kind));
     if (!connection) throw new PluginApiError('UNAVAILABLE', '这条模型连接不可用或不支持此任务');
-    return connection;
+    return effective(connection,pluginId);
 }

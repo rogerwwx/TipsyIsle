@@ -1,9 +1,13 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { commandCompatibilityRuntime } from '../compatibility/runtime-client';
 import { DEFAULT_CONTEXT_TOKENS } from '../core/generation-defaults';
+import { buildGeminiConversation } from '../core/gemini-completion';
+import { isGeminiSource } from '../core/gemini-endpoint';
+import { resolveUseSystemPrompt } from '../core/prompt-post-process';
+import { schemaRegistryStore } from '../registry/schema-registry';
 import { getScopedVariables, replaceScopedVariables, resolveMergedVariables, scopedVariableStore } from '../store/scoped-variable-store';
 import { refreshPromptInspectorPreview, workspaceStore, type WorkspaceState } from '../store/workspace-store';
-import type { ChatMessageNode, NormalizedCharacterCard, NormalizedPreset, VariableScopeLevel } from '../types';
+import type { AssembledPromptResult, ChatMessageNode, NormalizedCharacterCard, NormalizedPreset, VariableScopeLevel } from '../types';
 import { countPendingSettingsChanges, discardSettingsDraft, settingsDraftStore } from '../registry/settings-draft';
 import { commitSettingsDraft } from './settings-draft-actions';
 import { Icon } from './Icon';
@@ -12,6 +16,44 @@ import type { SettingsCategory } from './settings-presentation';
 import { runUiAction } from './workspace-ui-actions';
 
 export type InspectorTab = 'prompt-tree' | 'variables' | 'schema-settings';
+
+function GeminiPromptPreview({ prompt, preset, userName, charName }: {
+    prompt: AssembledPromptResult;
+    preset: NormalizedPreset;
+    userName: string;
+    charName: string;
+}) {
+    const values = schemaRegistryStore.useStore().values;
+    const source = String(values['api.chat_completion_source'] ?? '');
+    const model = prompt.generationSettings?.model ?? String(values['api.model'] ?? '');
+    const useSystemPrompt = resolveUseSystemPrompt(preset, values);
+    const [open, setOpen] = useState(false);
+    const [preview, setPreview] = useState<{ key: object; value: string; error?: boolean }>();
+    const isGoogle = isGeminiSource(source) || source === 'vertexai';
+    const key = useMemo(() => ({ model, useSystemPrompt, messages: prompt.messages, promptNames: { userName, charName } }),
+        [model, useSystemPrompt, prompt.messages, userName, charName]);
+
+    useEffect(() => {
+        if (!open || !isGoogle) return;
+        let active = true;
+        void buildGeminiConversation(key, async () => ({ inlineData: { mimeType: 'image/*', data: '（图片数据省略）' } }))
+            .then(body => { if (active) setPreview({ key, value: JSON.stringify(body, null, 2) }); })
+            .catch(() => { if (active) setPreview({ key, value: '无法预览 Gemini 消息。', error: true }); });
+        return () => { active = false; };
+    }, [open, isGoogle, key]);
+
+    if (!isGoogle) return null;
+    return (
+        <details className="ttm-assembled-item" onToggle={event => setOpen(event.currentTarget.open)}>
+            <summary>Gemini 请求预览</summary>
+            {open && <>
+                <p className="ttm-asset-help">根据当前连接与组装结果预览，发送时可能再经插件改写或上下文裁剪。</p>
+                {preview?.key !== key ? <p role="status">正在转换…</p>
+                    : preview.error ? <p role="alert">{preview.value}</p> : <pre>{preview.value}</pre>}
+            </>}
+        </details>
+    );
+}
 
 interface WorkspaceInspectorProps {
     tab: InspectorTab;
@@ -165,12 +207,24 @@ export function WorkspaceInspector({
                             </div>
                         </div>
 
+                        <GeminiPromptPreview prompt={promptInfo} preset={activePreset} userName={state.userName} charName={activeCharacter.name} />
+                        {!!promptInfo.emptyPromptSlots?.length && (
+                            <details className="ttm-assembled-item">
+                                <summary>预览中省略的内容（{promptInfo.emptyPromptSlots.length}）</summary>
+                                <ul>
+                                    {promptInfo.emptyPromptSlots.map((slot, index) => (
+                                        <li key={index}>{slot.name} <small>{slot.reason === 'budget' ? '部分或全部示例超出可用空间' : slot.reason === 'expanded-empty' ? '宏或正则处理后为空' : '没有正文'}</small></li>
+                                    ))}
+                                </ul>
+                            </details>
+                        )}
                         <div className="ttm-assembled-list">
                             {promptInfo.messages.map((msg, idx) => (
                                 <div key={idx} className="ttm-assembled-item">
                                     <header>
                                         <span className={`ttm-role-tag is-${msg.role}`}>[{msg.role}]</span>
                                         <strong>{msg.sourceLabel}</strong>
+                                        {msg.name && <small>{msg.name}</small>}
                                         <small>{msg.estimatedTokens} tok</small>
                                     </header>
                                     <pre>{msg.content}</pre>

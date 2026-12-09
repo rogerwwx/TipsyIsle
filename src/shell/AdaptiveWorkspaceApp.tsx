@@ -4,6 +4,7 @@ import { WorkspaceInspector, type InspectorTab } from './WorkspaceInspector';
 import { ConversationComposer } from './ConversationComposer';
 import { ConversationHistory } from './ConversationHistory';
 import { StoryConversationManager, storyConversationId } from './StoryConversationManager';
+import { SceneMemoryControls } from './SceneMemoryControls';
 import type { ChatListEntry } from './chat-selection';
 import { ConversationReading } from './ConversationReading';
 import { WorkspaceHome } from './WorkspaceHome';
@@ -592,7 +593,7 @@ export function AdaptiveWorkspaceApp() {
         const button = (action: (anchor: HTMLButtonElement) => void, options: { disabled?: boolean; iconOnly?: boolean; className?: string; label?: string; title?: string; pressed?: boolean; current?: 'page' } = {}) => {
             const label = partText(skin, part, options.label);
             return <button key={id} type="button" data-ti-part={id} className={options.className ?? (options.iconOnly ? 'ttm-icon-btn' : area === 'toolbar' || area === 'more' || area.startsWith('input-') ? 'ttm-chip-btn' : 'ttm-btn-secondary')}
-                title={options.title ?? label} aria-label={options.iconOnly ? options.title ?? label : undefined} aria-pressed={part === 'history' ? undefined : options.pressed} aria-expanded={part === 'history' ? manageStoryChats ? !!storyConversationAnchor : historyOpen : opensNewChatMenu ? !!newChatMenu : undefined} aria-haspopup={part === 'history' && manageStoryChats && compactLayout ? 'dialog' : opensNewChatMenu ? 'menu' : undefined} aria-controls={part === 'history' ? manageStoryChats ? storyConversationId : 'ttm-conversation-history' : undefined} aria-current={options.current} disabled={options.disabled} onClick={event => action(event.currentTarget)}>
+                title={options.title ?? label} aria-label={part==='new-chat' && area==='conversation' ? '新对话' : options.iconOnly ? options.title ?? label : undefined} aria-pressed={part === 'history' ? undefined : options.pressed} aria-expanded={part === 'history' ? manageStoryChats ? !!storyConversationAnchor : historyOpen : opensNewChatMenu ? !!newChatMenu : undefined} aria-haspopup={part === 'history' && manageStoryChats && compactLayout ? 'dialog' : opensNewChatMenu ? 'menu' : undefined} aria-controls={part === 'history' ? manageStoryChats ? storyConversationId : 'ttm-conversation-history' : undefined} aria-current={options.current} disabled={options.disabled} onClick={event => action(event.currentTarget)}>
                 {part === 'profile' && !assetUrl(skin, skin?.art[part]) ? <CharacterAvatar name={state.userName} avatar={getActivePersona(state)?.image} fallback="user" />
                     : <ShellPartIcon skin={skin} id={part} name={part === 'focus' ? sidebarCollapsed ? 'panel' : 'focus' : undefined} size={area === 'mobile' || options.iconOnly ? 20 : area === 'toolbar' ? 15 : 17} />}
                 {!options.iconOnly && <span>{label}</span>}
@@ -605,13 +606,13 @@ export function AdaptiveWorkspaceApp() {
             case 'sidebar-settings': return button(() => openInspector('schema-settings'), { label: '设置' });
             case 'routes': return button(anchor => openStoryRoutes(undefined, anchor), { iconOnly: area === 'conversation', disabled: !hasStory, title: `${partText(skin, part)}，共 ${branchOptions.length} 条` });
             case 'profile': return button(setPersonaAnchor, { iconOnly: area === 'conversation', className: area === 'conversation' ? 'ttm-profile-entry ttm-icon-btn' : undefined });
-            case 'history': return manageStoryChats ? button(anchor => setStoryConversationAnchor(current => current ? undefined : anchor), {
+            case 'history': return manageStoryChats ? <span key={id} className="ttm-chat-entries">{area==='conversation' && !showingHome && !isFree && hasStory && <SceneMemoryControls key={state.activeChatId} mobile={compactLayout} capsule />}{button(anchor => setStoryConversationAnchor(current => current ? undefined : anchor), {
                 label: '会话', title: '故事会话', className: area === 'conversation' ? 'ttm-btn-ghost ttm-story-chat-trigger' : undefined,
-            }) : button(() => setHistoryOpen(value => !value), { title: '当前分支', iconOnly: area === 'conversation', className: area === 'conversation' ? `ttm-icon-btn${historyOpen ? ' is-active' : ''}` : undefined });
+            })}</span> : button(() => setHistoryOpen(value => !value), { title: '当前分支', iconOnly: area === 'conversation', className: area === 'conversation' ? `ttm-icon-btn${historyOpen ? ' is-active' : ''}` : undefined });
             case 'new-chat': return button(anchor => {
                 if (isFree && !showingHome) void beginFreeChat();
                 else setNewChatMenu(newChatMenu ? undefined : anchor);
-            }, { disabled: !workspaceReady || (isFree ? nightActionsBusy : generating), title: '新建对话', iconOnly: isFree && area === 'conversation' });
+            }, { disabled: !workspaceReady || (isFree ? nightActionsBusy : generating), title: area==='conversation' ? '新对话' : '新建对话', iconOnly: isFree && area === 'conversation' });
             case 'reading': return button(compactReadingControls, { disabled: !hasChat });
             case 'continue': return button(() => void composer.requestGenerate(), { disabled: !canPlay || generating });
             case 'regenerate': return button(regenerate, { label: isFree && lastMessage?.role === 'user' ? '生成回复' : undefined,
@@ -679,7 +680,7 @@ export function AdaptiveWorkspaceApp() {
                     <button type="button" className="ttm-btn-ghost ttm-home-link" data-guide="home" aria-label="首页" title="返回首页" aria-current={showingHome && !showNightShelf && (!compactLayout || mobileTab === 'chat') ? 'page' : undefined} onClick={showHome}>
                         <Icon name="home" width={18} height={18} /><span>首页</span>
                     </button>
-                    <button type="button" className="ttm-btn-ghost ttm-quick-chat" disabled={clearing} onClick={showNightList} title="打开夜灯会话列表"
+                    <button type="button" className="ttm-btn-ghost ttm-quick-chat" disabled={clearing} onClick={showNightList} aria-label={freeChatName} title="打开夜灯会话列表"
                         aria-current={showNightShelf || (isFree && !showingHome && mobileTab === 'chat') ? 'page' : undefined}>
                         <Icon name="chat" width={16} height={16} /><span>{freeChatName}</span>
                     </button>
@@ -687,7 +688,7 @@ export function AdaptiveWorkspaceApp() {
                         aria-label={readingColorAction} title={readingColorAction} onClick={toggleReadingColorScheme}>
                         <Icon name={darkReading ? 'sun' : 'moon'} />
                     </button>
-                    <WorkspacePluginMenu />
+                    <WorkspacePluginMenu storyPage={!showingHome && !showNightShelf && !isFree && (!compactLayout || mobileTab==='chat')} />
                 </div>
             </header>
 

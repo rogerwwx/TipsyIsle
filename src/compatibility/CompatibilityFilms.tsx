@@ -9,6 +9,8 @@ import { loadMedia, mediaIdentity } from '../plugins/native/media';
 import { openPluginMessageCommand } from '../plugins/native/PluginCommands';
 import { canDeleteFilm, currentMediaTake, dispatchMediaAction, projectMedia, type MediaProjection } from '../plugins/native/reply-media';
 import { FilmLightbox, StageLight } from '../plugins/native/ReplyMediaSlot';
+import { FilmActionSheet } from '../plugins/native/FilmActionSheet';
+import { studioSlot } from '../plugins/native/studio-slot';
 import { readingSwipeId } from '../shell/reading-bookmark';
 import { getActiveChatMessages, workspaceStore } from '../store/workspace-store';
 import type { CompatFilmSlot } from './film-surface';
@@ -39,6 +41,7 @@ export function CompatibilityFilms({
     const [busyKeys, setBusyKeys] = useState<Record<string, boolean>>({});
     const [faults, setFaults] = useState<Record<string, string>>({});
     const [lightboxKey, setLightboxKey] = useState('');
+    const [toolsKey,setToolsKey]=useState(''),tools=slots.get(toolsKey);
 
     useEffect(() => {
         activeSessionRef.current = session;
@@ -46,6 +49,7 @@ export function CompatibilityFilms({
         setBusyKeys({});
         setFaults({});
         setLightboxKey('');
+        setToolsKey('');
         return () => {
             if (activeSessionRef.current === session) {
                 activeSessionRef.current = '';
@@ -104,11 +108,12 @@ export function CompatibilityFilms({
                 label: item.label,
                 subtitle: item.subtitle,
                 ratio: item.aspectRatio ?? '3:2',
-                palette: item.palette,
+                palette: studioSlot(plugin.manifest)?['#13151A','#0B0C0F']:item.palette,
                 presentation: item.presentation,
                 takeIndex,
                 takeCount: takes.length,
                 canStage: plugin.grants.includes('ui.stage'),
+                studioSheet:!!studioSlot(plugin.manifest),
                 canDelete: canDeleteFilm(plugin, item),
                 mediaId,
                 commandId: item.commandId,
@@ -155,6 +160,8 @@ export function CompatibilityFilms({
             const action = typeof event.data.action === 'string' ? event.data.action : '';
             const slot: MediaProjection | undefined = slotsRef.current.get(key);
             if (!slot) return;
+
+            if(action==='tools'){if(!slot.waiting && studioSlot(slot.plugin.manifest))setToolsKey(slot.key);return;}
 
             if (action === 'lightbox') {
                 setLightboxKey(slot.key);
@@ -273,6 +280,7 @@ export function CompatibilityFilms({
     return (
         <div className="ti-compat-films">
             {showStage && <StageLight slot={stage} />}
+            {tools && <FilmActionSheet slot={tools} onZoom={()=>setLightboxKey(tools.key)} onClose={()=>setToolsKey('')}/>}
             {lightboxSlot && <FilmLightbox key={lightboxKey} slot={lightboxSlot} group={lightboxSlot.sceneGroup ? [...slots.values()].filter(slot=>slot.sceneGroup===lightboxSlot.sceneGroup) : undefined} onClose={() => setLightboxKey('')} />}
         </div>
     );

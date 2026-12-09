@@ -4,6 +4,12 @@ import type { TriviumApi, TriviumDatabase, TriviumFailure, TriviumHook } from '.
 export * from './trivium.js';
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonMap = Record<string, Json>;
+export interface MediaLabel { id:string; name:string; image?:MediaRef }
+export interface MediaLabelRow { key:string; labels:MediaLabel[] }
+export interface MediaLabelInput {
+    catalog:{name:string;aliases:readonly string[]}[]; routeValues:JsonMap;participants?:{id:string;name:string;role:StoryParticipant['role']}[];
+    items:{key:string;slotId:string;mediaId:string;values:JsonMap;attachment:Json|null;continuation?:Json}[];
+}
 export type Immutable<T, Depth extends 0[] = []> = Depth['length'] extends 6 ? T
     : T extends object ? { readonly [K in keyof T]: Immutable<T[K], [...Depth, 0]> } : T;
 export type Permission = 'story.read' | 'story.events' | 'storage.device' | 'storage.route' | 'storage.reply'
@@ -30,6 +36,10 @@ export interface CommandDeclaration {
     replyMediaLabel?: string;
 }
 export interface PluginManifest {
+    /** Story page only; up to two actions, each targeting a workspace command or a studio tab. Omit to keep the default studio entry. */
+    headerActions?: {icon:'film'|'aperture'|'book'|'settings'; title:string; ariaLabel?:string; tab?:'floor'|'archive'|'filmstrip'|'settings'; command?:string}[];
+    filmStudio?: {title:string;imprint:string;floor:string;archive:string;combos:string;wardrobe?:string;export:string;binding:string;prompt:string;connectionSettings:string[];appearanceSettings:string[]};
+    mediaLabels?: boolean;
     replyAttachment?: { tag:string; version:number; modeSetting:string; modeValue:string; enabledSetting?:string };
     personaImage?: { label: string };
     referenceIndex?: { commands: string[]; version: number; partitionSetting?: string };
@@ -38,7 +48,7 @@ export interface PluginManifest {
     version: string; hostApi: string; storageVersion: number; permissions: Permission[];
     entrypoints: { main: string; migrate?: string; attachment?:string }; resources?: string[];
     commands?: CommandDeclaration[]; events?: StoryEvent[]; generation?: boolean; settings?: SettingField[];
-    pipeline?: ('beforeScan' | 'afterScan')[];
+    pipeline?: ('beforeScan' | 'afterScan' | 'memoryRecall')[];
     /** 为指定集合选择宿主全文索引，可通过 host.capabilities 查询可用性。 */
     indexes?: { collection: string; backend: 'triviumdb-bm25' }[];
     databases?: TriviumDatabase[];
@@ -86,10 +96,18 @@ export interface StoryStorageTarget { route: RouteAddress; reply?: MessageRef }
 export type PanelTheme = 'default' | 'darkroom' | 'editorial' | 'nocturne';
 export type PanelActionIcon = 'sparkle' | 'film' | 'stage' | 'trash' | 'download' | 'refresh' | 'sliders';
 export type PanelBlock = { type: 'text'; text: string } | { type: 'list'; items: string[] };
+export interface SurfaceShot {
+    subjects?: MediaLabel[];
+    code:string; anchor:string; status:string; developing?:boolean; id?:string; archived?:string; raw?:string;
+    references:{label:string; image?:MediaRef}[];
+    actions:{id:string; label:string; values:Record<string,string>}[];
+}
 export type SurfaceBlock = PanelBlock | { type: 'table'; columns: string[]; rows: string[][] }
+    | {type:'collection'; layout:'cards'|'grid'|'choices'; more?:{id:string;label:string}; items:{label:string;image?:MediaRef;badge?:string;accent?:boolean;caption?:string;field?:string;checked?:boolean;details?:{label:string;text:string}[];actions?:{id:string;label:string;values:Record<string,string>}[]}[]}
+    | { type:'shot-list'; model:string; style:string; warnings:string[]; shots:SurfaceShot[] }
     | { type: 'media'; id: string; label: string; caption?: string; meta?: string; featured?: boolean }
     | { type: 'image-prompt'; id: string; archived?: string; expanded?: boolean }
-    | { type: 'reference'; image?: MediaRef; label: string; caption?: string }
+    | { type: 'reference'; image?: MediaRef; label: string; caption?: string; actions?: { id: string; label: string; values: Record<string, string> }[] }
     | { type: 'notice'; text: string; tone?: 'info' | 'success' | 'warning' }
     | { type: 'badges'; items: { label: string; value?: string; tone?: 'default' | 'accent' | 'muted' }[] }
     | { type: 'filmstrip'; label?: string; items: { id: string; label: string; caption?: string; active?: boolean; actionId?: string; value?: string }[] };
@@ -101,7 +119,7 @@ export type PanelField = {
 export interface Panel {
     title: string; theme?: PanelTheme; eyebrow?: string; subtitle?: string;
     blocks?: SurfaceBlock[]; fields?: PanelField[];
-    actions?: { id: string; label: string; kind?: 'primary' | 'secondary' | 'danger' | 'ghost'; icon?: PanelActionIcon }[];
+    actions?: { id: string; label: string; kind?: 'primary' | 'secondary' | 'danger' | 'ghost'; icon?: PanelActionIcon; upload?: 'image' }[];
     /** Passed back on the next action in this panel, never persisted by the host. */
     state?: Json;
     /** HTML and CSS from the signed package. Interact through forms and data-action buttons. */
@@ -166,6 +184,10 @@ export interface PromptStageInput extends GenerationInput {
     activations?: WorldActivation[]; activationCount?: number;
 }
 export interface BeforeScanResult { injections?: PromptInjection[]; macros?: Record<string, string> }
+export interface MemoryRecallInput { route: RouteAddress; query: string; beforeFloor: number; maxEntries: number; maxChars: number; maxTokens: number }
+export interface MemoryRecallCandidate { target: MessageRef; start: number; length: number }
+export type MemoryRecallApi = Pick<ReadonlyPluginApi,'hostApi' | 'settings'> & { readonly story: Pick<PluginApi['story'],'readMessages' | 'getMessage'> };
+export type MemoryRecallProvider = (api: MemoryRecallApi, input: Immutable<MemoryRecallInput>) => Awaitable<MemoryRecallCandidate[] | void>;
 export interface AfterScanResult { history?: HistoryEdit[]; injections?: Omit<PromptInjection, 'scan'>[] }
 export interface ToolDeclaration { id: string; description: string; parameters: JsonMap }
 export interface ToolInput { id: string; args: JsonMap; generationId: string }
@@ -176,8 +198,8 @@ export interface ServiceInput { id: string; method: string; args: Json; caller: 
 export interface ServiceOutput { value: Json; tasks?: string[]; media?: string[] }
 
 export type ModelKind = 'chat' | 'image' | 'speech' | 'embedding';
-export interface DirectorBackendCapabilities { backendProfile?: 'nai45' | 'nai5' | 'nai5-medium' | 'gpt-image' | 'gemini-image' | 'workflow-tag' | 'workflow-natural'; promptStyle?: 'tag' | 'natural' }
-export interface ModelConnection { id: string; label: string; model: string; kinds: ModelKind[]; providerKind?: ImageProviderKind | 'chat' | 'embedding' | 'speech'; imageCapabilities?: ImageCapability[]; backendCapabilities?: DirectorBackendCapabilities; maxRefImages?: number; supportsComboRef?: boolean; workflowProfiles?: { id: string; label: string; slots: string[] }[] }
+export interface DirectorBackendCapabilities { backendProfile?: 'nai45' | 'nai5' | 'nai5-medium' | 'gpt-image' | 'gemini-image' | 'krea2' | 'workflow-tag' | 'workflow-natural'; promptStyle?: 'tag' | 'natural' }
+export interface ModelConnection { id: string; label: string; model: string; kinds: ModelKind[]; providerKind?: ImageProviderKind | 'chat' | 'embedding' | 'speech'; imageCapabilities?: ImageCapability[]; backendCapabilities?: DirectorBackendCapabilities; maxRefImages?: number; supportsComboRef?: boolean; workflowProfiles?: { id: string; label: string; slots: string[] }[]; nsfwPreferred?: boolean }
 export type ModelRequest = { connection: string } & (
     { kind: 'chat'; messages: { role: MessageRole; content: string }[]; maxTokens?: number; temperature?: number; stream?: boolean; schema?: JsonMap; cacheKey?: string }
     | ImageModelRequest
@@ -202,9 +224,15 @@ export interface PluginApi {
     readonly context: Immutable<{ story: StoryRef | null; target?: MessageRef; route: RouteAddress | null }>;
     readonly settings: Immutable<Settings>;
     readonly story: {
+        /** Current route only; needs story.read. Time is the latest recorded anchor, not a live clock. */
+        memory?(options?: { offset?: number; limit?: number }): Promise<Immutable<{
+            storyTime: string | null; asOfFloor: number | null; contextLimit: number; estimatedUsed: number; remaining: number;
+            chapters: { fromFloor: number; toFloor: number; storyTime: string; location: string; participants: string[]; summary: string }[]; nextOffset: number | null;
+        }>>;
         replyAttachment?(target:MessageRef):Promise<Json|null>;
+        latestContinuation?():Promise<Json|null>;
         participants(): Promise<Immutable<StoryParticipant[]>>;
-        visualSources(): Promise<Immutable<{ characterId: string; layoutMode: 'tipsy-bubble' | 'novel-reader' | 'adv-galgame' | 'im-messenger'; people: string[]; profiles: Record<string, string>; gallery: string[]; characters?: CharacterVisualEntry[]; worldContext?: string; inferredStyle?: string }>>;
+        visualSources(options?: {includeCardImages?:boolean}): Promise<Immutable<{ characterId: string; layoutMode: 'tipsy-bubble' | 'novel-reader' | 'adv-galgame' | 'im-messenger'; people: string[]; profiles: Record<string, string>; gallery: string[]; cardImages?: Extract<MediaRef,{source:'card.asset'}>[]; characters?: CharacterVisualEntry[]; worldContext?: string; inferredStyle?: string }>>;
         referenceIndex?(input:{known:{name:string;aliases:readonly string[]}[];speakers:string[];cutoff:number;reset:boolean}):Promise<{rows:[string,{label:string;floor:number;context:string}][];pending:boolean}>;
         inlinePlan?(ref: MessageRef): Promise<import('./lumina-plan').LuminaPlan | null>;
         /** Newest page by default, ordered oldest first within a page. Use nextBefore on this snapshot to page further. */
@@ -253,6 +281,14 @@ export interface PluginApi {
     };
     readonly host: { capabilities(): Promise<Immutable<HostCapabilities>> };
     readonly models: { connections(): Promise<Immutable<ModelConnection[]>>; start(input: ModelRequest): Promise<string>; checkImageReference?(ref: import('./director').MediaRef): Promise<boolean> };
+    /** Available when the host advertises `media.background.v1`. Finished results are imported into reply media by the host. */
+    readonly backgroundMedia?: {
+        submit(input: BackgroundMediaBatch): Promise<Immutable<{ jobs: string[] }>>;
+        /** Wait for a phase change, up to 1500 ms. An acknowledged job can include its imported media handle. */
+        read(input: { jobId: string; after?: BackgroundMediaPhase; waitMs?: number }): Promise<Immutable<BackgroundMediaStatus | null>>;
+        list(input: { route: RouteAddress; reply: MessageRef }): Promise<Immutable<{jobId:string;phase:BackgroundMediaPhase;slotId:string}[]>>;
+        cancel(jobId: string): Promise<void>;
+    };
     readonly tasks: {
         await(id: string): Promise<Immutable<TaskView>>;
         read(options: { id: string; after?: number; waitMs?: number }): Promise<Immutable<TaskView>>;
@@ -284,6 +320,16 @@ export interface PluginApi {
     readonly jobs: { schedule(input: JobScheduleInput): Promise<string>; awaitReply(): Promise<Immutable<ReplySaved>> };
     readonly replyMedia: { developing(item: Pick<import('./director.js').ReplyMediaItem, 'slotId' | 'label' | 'aspectRatio' | 'anchor' | 'palette' | 'presentation'> & Partial<Pick<import('./director.js').ReplyMediaItem, 'subtitle' | 'commandId' | 'actions' | 'status' | 'takes' | 'activeTake' | 'group'>>): Promise<void> };
 }
+export type BackgroundMediaPhase = 'queued' | 'running' | 'ready' | 'failed' | 'cancelled' | 'interrupted' | 'acknowledged';
+export interface BackgroundMediaStatus { jobId: string; phase: BackgroundMediaPhase; outcome?: 'ready' | 'failed' | 'cancelled' | 'interrupted'; media?: MediaHandle }
+export interface BackgroundMediaBatch {
+    parallel?: 1 | 2;
+    /** Up to 64 jobs. `jobId` must stay stable for the same plugin, route and reply revision. */
+    jobs: { jobId: string; request: ImageModelRequest; route: RouteAddress; reply: MessageRef;
+        slot: Omit<import('./director.js').ReplyMediaItem, 'status' | 'revision' | 'takes' | 'activeTake'>;
+        resultRow?: { key: string; fields: JsonMap }; onSaved?: JsonMap; expectedModel?: string }[];
+}
+
 export type ReadonlyPluginApi = Pick<PluginApi, 'host' | 'hostApi' | 'context' | 'settings' | 'resources' | 'log'> & {
     readonly storage: Pick<PluginApi['storage'], 'read' | 'readAt'>;
     readonly story: Omit<PluginApi['story'], 'preview' | 'commit' | 'undo' | 'open'>;
@@ -296,6 +342,7 @@ type EventPluginApi = Omit<PluginApi, 'ui' | 'story'> & { readonly story: Omit<P
 export interface PluginDefinition {
     personaImage?(input: Immutable<{ persona: { id: string; name: string }; values: JsonMap; mediaId?: string }>): Awaitable<{ mediaId: string | null } | { patch: StoragePatch }>;
     indexReferences?(input: Immutable<ReferenceIndexBatch>): Awaitable<ReferenceFloorResult[]>;
+    mediaLabels?(input: MediaLabelInput): Awaitable<MediaLabelRow[]>;
     tdbHooks?: Record<string, TriviumHook>;
     onJob?: (api: EventPluginApi, job: Immutable<JobContext>) => Awaitable<void>;
     onMediaAction?: (api: EventPluginApi, event: Immutable<MediaAction>) => Awaitable<void>;
@@ -305,6 +352,7 @@ export interface PluginDefinition {
     onRouteChanged?: (api: ReadonlyPluginApi, event: Immutable<RouteChanged>) => Awaitable<void>;
     contribute?: (api: ReadonlyPluginApi, input: Immutable<GenerationInput>) => Awaitable<PromptContribution | void>;
     beforeScan?: (api: ReadonlyPluginApi, input: Immutable<PromptStageInput>) => Awaitable<BeforeScanResult | void>;
+    memoryRecall?: MemoryRecallProvider;
     afterScan?: (api: ReadonlyPluginApi, input: Immutable<PromptStageInput>) => Awaitable<AfterScanResult | void>;
     /** Notification only. Call story.changes with your stored cursor to catch up. */
     onStoryChange?: (api: EventPluginApi, input: Immutable<{ cursor: string }>) => Awaitable<void>;

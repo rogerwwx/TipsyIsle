@@ -278,6 +278,9 @@ export interface ChatMessageNode {
     branchOrigin?: string;
     branchLabel?: string;
     storySummaries?: Record<string, import('./pipeline/story-summary').StorySummary>;
+    sceneArcs?: import('./pipeline/scene-arcs').SceneArc[];
+    volumes?: import('./pipeline/volume-summary').VolumeSummary[];
+    ledgerEntries?: import('./pipeline/temporal-ledger').LedgerEntry[];
     branchBases?: Record<string, import('./store/branch-state').BranchState>;
     branchStates?: Record<string, import('./store/branch-state').BranchState>;
     nativePluginReplies?: import('./plugins/native/storage').SwipePluginBuckets;
@@ -302,6 +305,7 @@ export interface ChatMessageNode {
 }
 
 export interface AssembledChatMessage {
+    budgetProtected?: boolean;
     name?: string;
     images?: string[];
     estimatedTokens?: number;
@@ -315,6 +319,9 @@ export interface AssembledChatMessage {
 export type AssembledPromptMessage = AssembledChatMessage;
 
 export interface AssembledPromptResult {
+    emptyPromptSlots?: Array<{ name: string; reason: 'empty' | 'expanded-empty' | 'budget' }>;
+    recallBeforeFloor?: number;
+    sceneBudget?: { branchId: string; fixedTokens: number };
     generationSettings?: { model: string; stream: boolean; parameters: Record<string, unknown> };
     /** Opaque resident-author-state lease; never persisted with a chat. */
     templateTransactionId?: string;

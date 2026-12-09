@@ -23,13 +23,15 @@ import type { NormalizedCharacterCard, NormalizedLorebook, NormalizedPreset, Pre
 import { enqueuePersistentOperation, persistRegisteredSnapshots, suspendRegisteredPersistence, waitForReplicaCommit, holdReplicaCommit, registeredSnapshots, acknowledgeSnapshots } from '../persistence';
 import { quickReplySets, type QuickReplySetData } from '../../sandbox/quick-reply';
 import { workspaceStore, type WorkspaceState, initialWorkspace } from './state';
-import { getCharacterWorldbooks, getActiveCharacter, getAvailableWorldbooks, classifyLibraryJson, isPngAssetName, isPngStoryCharacter, validateStoryCharacterJson, assertNewAsset } from './library';
+import { getCharacterWorldbooks, getActiveCharacter, getAvailableWorldbooks, classifyLibraryJson, isPngAssetName, isPngStoryCharacter, validateStoryCharacterJson, assertNewAsset, assetNameKey } from './library';
+import { characterBooks, characterUpgrade } from './character-upgrade';
 import { schedulePreview, currentTemplateJobs } from './prompt';
-import { persistWorkspace, persistWorkspaceNow } from './storage';
+import { commitWorkspaceMutation, persistWorkspace, persistWorkspaceNow } from './storage';
 import { setStatusBanner } from './notice';
 import { getActiveChatMessages } from './queries';
 import { captureChatContinuation, applyCharacterPersona, currentCharacterSwitch, applyArchivedChatState, createChat, storySaveAvailable } from './sessions';
 import { captureMessageSnapshot } from './branches';
+import { runBranchOperation } from '../branch-runtime';
 
 export function worldbooksChanged(): void { schedulePreview(); }
 
@@ -604,13 +606,83 @@ export async function clearImportedWorkspace(): Promise<void> {
     });
 }
 
-function addImportedCharacter(card: NormalizedCharacterCard): void {
-    const state = workspaceStore.getState();
-    assertNewAsset('角色卡', card, state.characters);
-    const books = [...new Map([card.characterBook, card.embeddedLorebook].filter((book): book is NormalizedLorebook => !!book).map(book => [book.id, book])).values()];
-    const catalog = [...getAvailableWorldbooks(state)];
-    for (const book of books) { assertNewAsset('世界书', book, catalog); catalog.push(book); }
-    workspaceStore.setState(draft => { draft.characters.push(card); draft.lorebooks.push(...books); });
+async function saveImportedCharacter(card: NormalizedCharacterCard) {
+    await waitForReplicaCommit();
+    return enqueuePersistentOperation(async () => {
+        storySaveAvailable();
+        return runBranchOperation(() => persistImportedCharacter(card));
+    });
+}
+
+async function persistImportedCharacter(card: NormalizedCharacterCard) {
+        const state = workspaceStore.getState();
+        const matches = state.characters.filter(item => assetNameKey(item.name) === assetNameKey(card.name));
+        if (matches.length > 1) throw new Error(`馆藏有多张同名角色卡「${card.name}」，无法确定要替换哪一张。`);
+        const previous = matches[0];
+        const catalog = [...getAvailableWorldbooks(state)];
+        if (!previous) {
+            assertNewAsset('角色卡', card, state.characters);
+            const books = characterBooks(card);
+            for (const book of books) { assertNewAsset('世界书', book, catalog); catalog.push(book); }
+            await commitWorkspaceMutation(() => workspaceStore.setState(draft => { draft.characters.push(card); draft.lorebooks.push(...books); }));
+            return { card, replaced: false };
+        }
+
+        const oldBooks = characterBooks(previous);
+        const otherBookIds = new Set(state.characters.filter(item => item.id !== previous.id).flatMap(item => characterBooks(item).map(book => book.id)));
+        const importedBooks = characterBooks(card);
+        const replacements = new Map<string, NormalizedLorebook>();
+        const replacedIds = new Set<string>();
+        for (const book of importedBooks) {
+            const owned = oldBooks.find(old => !otherBookIds.has(old.id) && !replacedIds.has(old.id) && assetNameKey(old.name) === assetNameKey(book.name))
+                ?? (oldBooks.length === 1 && importedBooks.length === 1 && !otherBookIds.has(oldBooks[0].id) ? oldBooks[0] : undefined);
+            const nextBook = owned ? { ...book, id: owned.id } : book;
+            assertNewAsset('世界书', nextBook, [...catalog.filter(item => item.id !== owned?.id), ...replacements.values()]);
+            if (owned) replacedIds.add(owned.id);
+            replacements.set(book.id, nextBook);
+        }
+        const next = { ...card, id: previous.id, avatar: card.avatar === 'default.png' ? previous.avatar : card.avatar,
+            characterBook: card.characterBook && replacements.get(card.characterBook.id),
+            embeddedLorebook: card.embeddedLorebook && replacements.get(card.embeddedLorebook.id) };
+        const books = [...replacements.values()];
+        const lorebooks = [...state.lorebooks.filter(book => !replacedIds.has(book.id)), ...oldBooks.filter(book => !replacedIds.has(book.id) && !state.lorebooks.some(item => item.id === book.id)), ...books];
+        const libraryState = { ...state, activeCharacterId: '', storyCharacterBinding: undefined, characterWorldbookBindings: {} };
+        const oldBinding = getCharacterWorldbooks(previous, libraryState);
+        const newBinding = getCharacterWorldbooks(next, { ...libraryState, characters: state.characters.map(item => item.id === next.id ? next : item), lorebooks, storyWorldbooks: undefined });
+        const upgrade = characterUpgrade(previous, next, oldBinding, newBinding);
+        const index = await listChatArchives();
+        const extras: Record<string, unknown> = {};
+        const summaries = [...index];
+        for (const [position, summary] of index.entries()) {
+            if (summary.characterId !== next.id) continue;
+            const chat = await loadChatArchive(summary.id);
+            if (!chat || chat.characterId !== next.id) continue;
+            const updated = upgrade.archive(chat);
+            extras[`chat_archive:${chat.id}`] = updated;
+            summaries[position] = { ...summary, characterName: next.name };
+        }
+        if (Object.keys(extras).length) extras.chat_archive_index = summaries;
+        const active = state.activeCharacterId === next.id;
+        await commitWorkspaceMutation(() => {
+            storySaveAvailable(true);
+            const live = workspaceStore.getState();
+            if (live.activeChatId !== state.activeChatId || live.activeCharacterId !== state.activeCharacterId || live.characters !== state.characters || live.lorebooks !== state.lorebooks) throw new Error('角色库或当前会话已变化，请重新导入。');
+            workspaceStore.setState(draft => {
+                draft.characters = draft.characters.map(item => item.id === next.id ? next : item);
+                draft.lorebooks = lorebooks;
+                const binding = draft.characterWorldbookBindings[next.id];
+                if (binding) draft.characterWorldbookBindings[next.id] = upgrade.remapBinding(binding);
+                if (!active) return;
+                draft.storyCharacter = next;
+                draft.storyCharacterBinding = upgrade.characterBinding(draft.storyCharacterBinding);
+                draft.storyWorldbooks = upgrade.worldbooks(draft.storyWorldbooks);
+                draft.messages = upgrade.messages(live.messages);
+                const chatBook = draft.chatWorldbookBindings[draft.activeChatId];
+                if (chatBook) draft.chatWorldbookBindings[draft.activeChatId] = upgrade.worldbookName(chatBook);
+            });
+        }, extras);
+        if (active) { void tavernEventBus.emit('character_changed', getActiveCharacter()); schedulePreview(); }
+        return { card: next, replaced: true };
 }
 
 export async function importStoryCharacter(file: File): Promise<string> {
@@ -618,10 +690,7 @@ export async function importStoryCharacter(file: File): Promise<string> {
     const png = isPngStoryCharacter(file);
     if (!png) validateStoryCharacterJson(await file.text());
     const card = await importCharacterFile(file, png);
-    storySaveAvailable();
-    addImportedCharacter(card);
-    await persistWorkspaceNow();
-    return card.id;
+    return (await saveImportedCharacter(card)).card.id;
 }
 
 export async function importAssetFile(file: File): Promise<string> {
@@ -643,10 +712,9 @@ async function importLibraryAsset(file: File, png: boolean, progress: (stage: st
     if (png) {
         progress('读取并解析角色卡');
         const card = await importCharacterFile(file);
-        progress('加入角色库');
-        addImportedCharacter(card);
         progress('保存到本机');
-        await persistWorkspaceNow();
+        const imported = await saveImportedCharacter(card);
+        if (imported.replaced) return `已更新同名角色卡「${card.name}」，保留现有会话与剧情进度。`;
         const book = card.characterBook ?? card.embeddedLorebook;
         return `已导入故事「${card.name}」：世界书 ${book?.entries.length ?? 0} 条，正则 ${card.regexScripts.length} 条。选择故事即可进入，附带世界书自动启用。`;
     }
@@ -719,9 +787,9 @@ async function importLibraryAsset(file: File, png: boolean, progress: (stage: st
     }
 
     const card = await importCharacterFile(file, false);
-    progress('加入角色库', 'JSON 角色卡');
-    addImportedCharacter(card);
-    progress('保存到本机'); await persistWorkspaceNow();
+    progress('保存到本机', 'JSON 角色卡');
+    const imported = await saveImportedCharacter(card);
+    if (imported.replaced) return `已更新同名角色卡「${card.name}」，保留现有会话与剧情进度。`;
     return `已导入故事「${card.name}」，选择故事即可进入，附带世界书自动启用。`;
 }
 

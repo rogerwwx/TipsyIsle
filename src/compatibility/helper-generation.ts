@@ -1,4 +1,6 @@
 import { fetchModelCatalog } from '../core/model-catalog';
+import { parseConnectionProfiles } from '../core/model-profiles';
+import { connectionLimit } from '../pipeline/context-budget';
 import { waitForReplicaCommit } from '../store/persistence';
 import { streamLlmCompletion, type CompletionResult, type StreamCompletionRequest } from '../core/platform-bridge';
 import { presetSamplingParameters } from '../core/generation-settings';
@@ -160,7 +162,7 @@ export async function generateForHelper(config: HelperGenerationConfig, raw: boo
         // Keep the active preset ID as variable-scope context even when selecting another prompt layout.
         input.preset = { ...structuredClone(selected), id: currentPreset.id, regexScripts: structuredClone(currentPreset.regexScripts ?? []) };
         if (usingSelectedPreset) {
-            input.maxContextTokens = selected.maxContextTokens ?? input.maxContextTokens;
+            input.maxContextTokens = Math.min(selected.maxContextTokens ?? Infinity, input.maxContextTokens!);
             input.maxResponseTokens = selected.maxResponseTokens ?? input.maxResponseTokens;
             input.promptPostProcessing = resolvePromptPostProcessing(samplerPreset);
         }
@@ -189,6 +191,10 @@ export async function generateForHelper(config: HelperGenerationConfig, raw: boo
         input.generationSettings = { parameters: requestedParameters, model: api.model ?? String(settings['api.model'] ?? ''),
             stream: config.should_stream ?? false, source: api.source ?? String(settings['api.chat_completion_source'] ?? 'openai') };
         internal?.configureInput?.(input);
+        const otherConnection = (api.apiurl && api.apiurl !== settings['api.custom_url']) || (api.model && api.model !== settings['api.model']);
+        const saved = otherConnection && parseConnectionProfiles(settings['api.connection_profiles']).find(profile => profile.baseUrl === api.apiurl && profile.model === api.model);
+        const limit = connectionLimit(internal?.provider?.contextWindow || (otherConnection ? saved && saved.contextWindow : settings['api.context_window']));
+        input.maxContextTokens = Math.min(input.maxContextTokens!, limit);
         const images = async (value: import('./contracts').HelperImage | undefined) => Promise.all((value === undefined ? [] : Array.isArray(value) ? value : [value]).map(item => typeof item === 'string' ? item : new Promise<string>((resolve, reject) => {
             const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(reader.error); reader.readAsDataURL(item);
         })));
@@ -210,8 +216,10 @@ export async function generateForHelper(config: HelperGenerationConfig, raw: boo
         const outputMessages = assembled.messages;
         const shouldStream = assembled.generationSettings?.stream ?? config.should_stream ?? false;
         const response = await streamLlmCompletion({ source: api.source ?? String(settings['api.chat_completion_source'] ?? 'openai'), baseUrl,
+            contextBudget: { limit: input.maxContextTokens!, response: input.maxResponseTokens!, tokenizer: input.tokenizer, historyIds: input.messages.map(message => message.id) },
             apiKey: api.key ?? String(settings['api.key'] ?? ''), model: assembled.generationSettings?.model ?? api.model ?? String(settings['api.model'] ?? ''),
             messages: outputMessages, includeBody: api.custom_include_body, excludeBody: api.custom_exclude_body, includeHeaders: api.custom_include_headers,
+            promptNames: { userName: input.userName, charName: input.character.name },
             parameters, useSystemPrompt: resolveUseSystemPrompt(samplerPreset, usingSelectedPreset ? undefined : settings), stream: shouldStream, signal: controller.signal, provider: internal?.provider,
             onToken: (text, reasoning = '') => { if (shouldStream && !controller.signal.aborted) progress(id, text, reasoning); } });
         controller.signal.throwIfAborted();

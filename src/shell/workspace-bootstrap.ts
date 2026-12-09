@@ -1,6 +1,7 @@
 import { initializeLanSync } from '../core/sync/engine';
 import { hydrateStorySettings } from '../registry/schema-registry';
 import { initializeNativeRuntime } from '../core/native-runtime';
+import { androidGenerationAvailable } from '../core/android-generation';
 import { refreshExtensionCatalog } from '../compatibility/extension-host';
 import { hydrateWorkspaceFromPlatform, authorMessageRevision, setStatusBanner } from '../store/workspace-store';
 import { hydrateVariablesFromPlatform } from '../store/scoped-variable-store';
@@ -43,10 +44,12 @@ export function initializeWorkspace(): Promise<void> {
             await refreshExtensionCatalog();
             await initializeStoryChanges(authorMessageRevision, registeredSnapshots()).catch(error => console.warn('无法载入插件存档日志', error));
             await finish(true);
+            if (androidGenerationAvailable()) await (await import('../store/workspace/android-draft')).recoverAndroidDraft().catch(() => setStatusBanner('后台草稿暂时无法恢复，原有存档未清空。'));
             measured('扩展与保存确认');
             report('成功', { stage: '工作区就绪', detail: times.join('；') });
             observeNativeRoutes();
             void initializeNativePlugins().catch(() => {});
+            if (androidGenerationAvailable()) void import('../plugins/native/background-media').then(module=>module.observeBackgroundMedia()).catch(()=>{});
             // Sync initialization itself waits for the author runtime and a quiet moment.
             setTimeout(() => {
                 void initializeLanSync().catch(error => setStatusBanner(`互通初始化失败：${String(error)}`));

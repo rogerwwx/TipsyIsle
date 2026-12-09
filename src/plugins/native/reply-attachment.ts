@@ -14,7 +14,7 @@ import { untilAbort } from './abortable';
 
 type Saved={id:string;record:AttachmentRecord};
 export interface AttachmentCandidate {prose:string;save(prose:string,floor:number):Promise<Saved>}
-export interface AttachmentSession {prefix:string;dynamic:string;delta(chunk:string):string;split(raw:string,reason?:string):AttachmentCandidate}
+export interface AttachmentSession {prefix:string;dynamic:string;envelope:{turn:string;tag:string;version:number};delta(chunk:string):string;split(raw:string,reason?:string):AttachmentCandidate}
 const preparedSchema=z.strictObject({prefix:z.string().min(1).max(96000),compact:z.string().min(1).max(96000),dynamic:z.string().max(24000),state:z.unknown()});
 const compiledSchema=z.strictObject({value:z.unknown(),continuation:z.unknown().optional(),recover:z.boolean().optional(),slots:z.array(replyMediaItemSchema).max(128).optional()});
 
@@ -39,7 +39,7 @@ export async function negotiateAttachment(providers:InstalledPlugin[],view:Story
     if(estimateTokenCount(prefix+dynamic)+64>space)throw Error('保留正文预算后没有足够上下文空间');
     const stream=()=>createEnvelopeStream(input.turn,spec.tag,spec.version,json=>({json,warnings:[] as string[]}));
     const live=stream();let emitted=0;
-    return {prefix,dynamic,delta(chunk){const visible=live.append(chunk),addition=visible.slice(emitted);emitted=visible.length;return addition;},split(raw,reason){
+    return {prefix,dynamic,envelope:{turn:input.turn,tag:spec.tag,version:spec.version},delta(chunk){const visible=live.append(chunk),addition=visible.slice(emitted);emitted=visible.length;return addition;},split(raw,reason){
         const reader=stream();reader.append(raw);const split=reader.finish(false,reason);
         return {prose:split.prose,async save(prose,floor){const revision=`${contentHash(prose).toString(36)}:${prose.length}`;
             const result=compiledSchema.parse(await run('compileAttachment',{state:prepared.state,prose,floor,revision,json:split.direction?.json,warning:split.warning,lengthLimited:!!split.direction?.warnings.length}));

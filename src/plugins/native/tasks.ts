@@ -2,6 +2,9 @@ import { z } from 'zod';
 import type { ModelRequest, Permission, TaskResult, TaskView } from '../../../packages/plugin-sdk/index.js';
 import { imageRequest } from './image-protocol';
 import { generateImage } from './image-adapter';
+import { holdGeneration } from '../../core/android-generation';
+import { connectionLimit } from '../../pipeline/context-budget';
+import { LUMINA_PLUGIN_ID } from './lumina-profile';
 import { detectRuntimeFlavor, streamLlmCompletion } from '../../core/platform-bridge';
 import { isGeminiSource } from '../../core/gemini-endpoint';
 import { isNativeRuntime, platformFetch, compatibilityOrigin } from '../../core/native-runtime';
@@ -18,6 +21,7 @@ interface Task {
     text: string; reasoning: string; deltas: { cursor: number; text: string; reasoning: string }[]; cursor: number;
     result?: Completed; error?: TaskView['error']; listeners: Set<() => void>; run: (context: Progress) => Promise<Completed>;
     finished?: number; wake?: ReturnType<typeof setTimeout>;
+    release?: () => Promise<void>;
 }
 interface Progress { signal: AbortSignal; append(text: string, reasoning?: string): void; progress(fraction: number): void }
 const all = new Map<string, Task>();
@@ -34,6 +38,7 @@ function update(task: Task, flush = false) {
     else task.wake ??= setTimeout(() => update(task, true), 40);
 }
 function finish(task: Task, state: Phase) {
+    void task.release?.(); task.release = undefined;
     task.state = state; task.finished = Date.now(); update(task, true);
 }
 function drain() {
@@ -67,7 +72,7 @@ function drain() {
         })();
     }
 }
-function start(owner: string, run: Task['run']) {
+function start(owner: string, run: Task['run'], image = false) {
     for (const [id, item] of all) if (item.finished && Date.now() - item.finished > 30 * 60_000) all.delete(id);
     const owned = [...all.values()].filter(task => task.owner === owner);
     if (owned.filter(task => !terminal(task.state)).length >= 4 || queue.length >= 32) throw new PluginApiError('QUOTA_EXCEEDED', '后台任务过多');
@@ -77,6 +82,7 @@ function start(owner: string, run: Task['run']) {
     }
     const id = crypto.randomUUID();
     const task: Task = { id, owner, readers: new Set(), controller: new AbortController(), state: 'queued', text: '', reasoning: '', deltas: [], cursor: 0, listeners: new Set(), run };
+    if (image && owner.split(':')[0] === LUMINA_PLUGIN_ID) task.release = holdGeneration('image');
     all.set(id, task); queue.push(task); drain();
     return id;
 }
@@ -146,7 +152,7 @@ const model = z.discriminatedUnion('kind', [
 ]);
 export async function startModel(owner: string, args: unknown, grants: string[], signal: AbortSignal, permissions:Permission[]=[]) {
     const data = model.parse(args) as ModelRequest;
-    const connection = await authorizedConnection(data.connection, data.kind, grants);
+    const connection = await authorizedConnection(data.connection, data.kind, grants,owner.split(':')[0]);
     if (data.kind === 'chat' && data.schema) jsonObject(data.schema);
     signal.throwIfAborted();
     return start(owner, async task => {
@@ -154,6 +160,7 @@ export async function startModel(owner: string, args: unknown, grants: string[],
             const gemini = isGeminiSource(connection.source);
             const compactMax = data.maxTokens ?? 4096;
             const response = await streamLlmCompletion({ ...connection, signal: task.signal, stream: data.stream ?? true, onToken: task.append,
+                contextBudget: { limit: connectionLimit(connection.contextWindow ?? connection.provider?.contextWindow), response: compactMax },
                 messages: data.messages.map(row => ({ ...row, tokens: 0, sourceId: 'plugin-task', sourceLabel: '插件模型任务' })),
                 includeHeaders: connection.headers, parameters: {
                     max_tokens: gemini ? Math.max(compactMax, 8192) : compactMax,
@@ -187,7 +194,7 @@ export async function startModel(owner: string, args: unknown, grants: string[],
             return { kind: 'embedding', vectors: values.map(row => row.embedding) };
         }
         throw new PluginApiError('INVALID_ARGUMENT','未知模型任务');
-    });
+    }, data.kind === 'image');
 }
 
 const networkSchema = z.strictObject({ url: z.string().max(4096), method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']).default('GET'),

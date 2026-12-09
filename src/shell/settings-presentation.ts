@@ -38,7 +38,7 @@ export const settingsFieldLabels: Record<string, Partial<SchemaFieldDescriptor>>
     'api.stream': help('流式输出', '开启后，在模型生成过程中逐步显示回复；正文和作者组件的呈现方式在「阅读与显示」中设置。'),
     'sampler.temperature': help('回复随机性 · 温度', '数值越高，措辞和情节通常越多变。使用作者预设时，可先保留预设带入的值。'),
     'sampler.max_tokens': help('单次回复长度上限', '默认 16,384 Token，可能包括推理内容。模型可以提前结束；过低可能截断正文或组件。'),
-    'sampler.context_max_tokens': help('上下文容量', '默认 262,144 Token，供提示词、历史、世界书及回复预留共同使用。请按所用模型的容量设置。'),
+    'sampler.context_max_tokens': help('预设上下文上限', '供提示词、历史、世界书和回复共同使用。实际容量取此值与「连接实际窗口」中较小的一个。'),
     'sampler.tokenizer': help('Token 计数方式', '默认自动选择词表。无法精确匹配的模型会采用估算，通常无需手动更换。'),
     'sampler.top_p': help('Top P', '限制候选词的累计概率范围，1 表示不截断；按模型或预设的建议调整。'),
     'sampler.top_k': help('Top K', '只考虑概率最高的若干候选词。0 表示不使用此限制，部分接口不支持。'),
@@ -115,6 +115,7 @@ for (const [id, title, description] of [
 ]) settingsFieldLabels[`mvu.${id}`] = help(title, description);
 
 export function settingsCategoryForField(id: string): SettingsCategory {
+    if (id.startsWith('memory.')) return 'story';
     if (id === 'api.stream') return 'reading';
     if (id.startsWith('api.') || id.startsWith('sampler.')) return 'connection';
     if (id.startsWith('mvu.') || id.startsWith('helper.') || id.startsWith('lorebook.') || id.startsWith('vectors.') || id === 'sandbox.enable_html_frames') return 'story';

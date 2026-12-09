@@ -2,7 +2,7 @@ import { filterMvuWorldbooks } from './mvu-worldbooks';
 import { worldinfoHash } from './worldinfo-hash';
 import _ from 'lodash';
 import { parse as parseYaml } from 'yaml';
-import { evaluateMacros, applyRegexScripts, orderedRegexScripts } from './macro-regex-engine';
+import { evaluateMacros, applyRegexScripts, applySendingRegex, orderedRegexScripts } from './macro-regex-engine';
 import { parseWorldInfoDecorators, isInitialWorldInfo, isSpecialWorldInfo } from './worldinfo-decorators';
 import { queryTemplateWorldInfo, sortTemplateWorldInfo, type TemplateWorldInfo, type WorldInfoQueryCondition } from './worldinfo-query';
 import { toHelperWorldbook } from '../compatibility/worldbook-codec';
@@ -203,7 +203,8 @@ export class TemplateRuntime {
         const values = this.environment.isDryRun ? { ...macro, variables: structuredClone(this.variables), globalVariables: structuredClone(this.globals) } : macro;
         let substituted = raw.split(/(<%[\s\S]*?%>)/g).map(part => part.startsWith('<%') ? part : evaluateMacros(this.hooks.hostMacros?.(this.nativeMacroMask?.(part) ?? part) ?? this.nativeMacroMask?.(part) ?? part, values)).join('');
         substituted = this.hooks.macroLikes?.(substituted, { message_id: this.message(this.currentMessageId)?.floor, role }) ?? substituted;
-        let regexed = importedRegexApplied ? substituted : applyRegexScripts(substituted, orderedRegexScripts(this.input.globalRegexScripts, this.input.preset.regexScripts, this.input.character.regexScripts),
+        const rules = orderedRegexScripts(this.input.globalRegexScripts, this.input.preset.regexScripts, this.input.character.regexScripts);
+        let regexed = importedRegexApplied ? substituted : stage === 'prompt' ? applySendingRegex(substituted,rules,role,depth,values) : applyRegexScripts(substituted, rules,
             { stage, isPrompt: stage !== 'render', isMarkdown: stage === 'render', depth, role, macroContext: values });
         regexed = this.regex.applyBasic(regexed, { stage, isPrompt: stage !== 'render', isMarkdown: stage === 'render', depth, role, macroContext: values,
             onError: (_rule, error) => { throw error; } });

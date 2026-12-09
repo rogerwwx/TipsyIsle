@@ -20,6 +20,14 @@ class MainActivity : TauriActivity() {
     private var appWebView: WebView? = null
     private var fullscreenClient: FullscreenChromeClient? = null
     private var foreground = false
+    private var deferredGenerationPause = false
+    private val pauseGenerationPage: () -> Unit = {
+        if (!foreground && deferredGenerationPause) {
+            deferredGenerationPause = false
+            appWebView?.onPause()
+        }
+    }
+    fun deferGenerationPause(): Boolean = (!foreground && GenerationService.keepsStoryPageActive()).also { deferredGenerationPause = it }
     private var needsForegroundFrame = false
     private val restoreForegroundFrame = Runnable {
         val webView = appWebView
@@ -38,14 +46,17 @@ class MainActivity : TauriActivity() {
         }
     }
     override fun onResume() {
+        deferredGenerationPause = false
         super.onResume()
         foreground = true
+        GenerationService.activityVisible(this, true)
         if (needsForegroundFrame && hasWindowFocus()) scheduleForegroundFrame()
         val wifi = applicationContext.getSystemService(android.content.Context.WIFI_SERVICE) as android.net.wifi.WifiManager
         discoveryLock = wifi.createMulticastLock("tipsy-lan-discovery").apply { setReferenceCounted(false); acquire() }
     }
     override fun onPause() {
         foreground = false
+        GenerationService.activityVisible(this, false)
         needsForegroundFrame = true
         appWebView?.removeCallbacks(restoreForegroundFrame)
         discoveryLock?.let { if (it.isHeld) it.release() }
@@ -57,6 +68,7 @@ class MainActivity : TauriActivity() {
         if (hasFocus && foreground && needsForegroundFrame) scheduleForegroundFrame()
     }
     override fun onDestroy() {
+        if (GenerationService.onStoryIdle === pauseGenerationPage) GenerationService.onStoryIdle = null
         fullscreenClient?.onHideCustomView()
         fullscreenClient = null
         appWebView?.removeCallbacks(restoreForegroundFrame)
@@ -64,6 +76,7 @@ class MainActivity : TauriActivity() {
         super.onDestroy()
     }
     override fun onCreate(savedInstanceState: Bundle?) {
+        GenerationService.onStoryIdle = pauseGenerationPage
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
     }

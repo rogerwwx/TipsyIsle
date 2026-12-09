@@ -61,6 +61,57 @@ test('gateway preserves upstream HTTP status and error body', async (t) => {
   assert.equal((await response.json()).error.message, 'rate limited');
 });
 
+test('native Claude gateway forwards actual cache reads and writes in its terminal SSE packet', async t => {
+  const upstream = await listen(t, http.createServer((req, res) => {
+    res.writeHead(200, {'Content-Type':'text/event-stream'});
+    const packets = [
+      {type:'message_start', message:{type:'message',role:'assistant',id:'msg-test',model:'test',content:[], usage:{input_tokens:4,cache_read_input_tokens:90,cache_creation_input_tokens:6,output_tokens:1}}},
+      {type:'content_block_start', index:0, content_block:{type:'text',text:''}},
+      {type:'content_block_delta', index:0, delta:{type:'text_delta',text:'ok'}},
+      {type:'content_block_stop', index:0},
+      {type:'message_delta', delta:{stop_reason:'end_turn'},usage:{output_tokens:8}},
+      {type:'message_stop'},
+    ];
+    res.end(packets.map(packet => `event: ${packet.type}\ndata: ${JSON.stringify(packet)}\n\n`).join(''));
+  }));
+  const base = await listen(t, createGateway({ databasePath: ':memory:' }));
+  const response = await fetch(`${base}/api/tipsy-isle/llm/stream`, {method:'POST', body:JSON.stringify({
+    source:'claude', model:'test', apiKey:'local-test', baseUrl:upstream, messages:[{role:'user', content:'ping'}], stream:true,
+  })});
+  const text = await response.text();
+  const chunks = text.split('\n').filter(line => line.startsWith('data: {')).map(line => JSON.parse(line.slice(6)));
+  assert.deepEqual(chunks.at(-1)?.usage, {prompt_tokens:100, prompt_cache_hit_tokens:90, cache_write_tokens:6, completion_tokens:8}, text);
+});
+
+test('native Gemini gateway keeps turn order and uses character names for examples', async t => {
+  let body;
+  const upstream = await listen(t, http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    body = JSON.parse(Buffer.concat(chunks));
+    res.writeHead(200, {'Content-Type':'text/event-stream'});
+    res.end(`data: ${JSON.stringify({candidates:[{content:{role:'model',parts:[{text:'ok'}]},finishReason:'STOP'}]})}\n\n`);
+  }));
+  const base = await listen(t, createGateway({databasePath:':memory:'}));
+  const response = await fetch(`${base}/api/tipsy-isle/llm/stream`, {method:'POST',body:JSON.stringify({
+    source:'gemini', model:'gemini-2.5-pro', apiKey:'local-test', baseUrl:upstream, useSystemPrompt:false,
+    promptNames:{userName:'Player',charName:'Partner'}, messages:[
+      {role:'system',content:'Identity'}, {role:'assistant',content:'Acknowledged'}, {role:'assistant',content:'Ready'},
+      {role:'user',content:'Setup'}, {role:'system',name:'example_assistant',content:'Sample'},
+      {role:'user',content:[{type:'image_url',image_url:{url:'data:image/png;base64,aA=='}}]},
+      {role:'system',content:'After image'},
+    ],
+  })});
+  const output = await response.text();
+  assert.match(output, /"content":"ok"/);
+  assert.equal(body.systemInstruction, undefined);
+  assert.deepEqual(body.contents, [
+    {role:'user',parts:[{text:'Identity'}]},
+    {role:'model',parts:[{text:'Acknowledged\n\nReady'}]},
+    {role:'user',parts:[{text:'Setup\n\nPartner: Sample'}, {inlineData:{mimeType:'image/png',data:'aA=='}}, {text:'After image'}]},
+  ]);
+});
+
 test('client cancellation closes the upstream generation request', async (t) => {
   let markClosed;
   const upstreamClosed = new Promise(resolve => { markClosed = resolve; });

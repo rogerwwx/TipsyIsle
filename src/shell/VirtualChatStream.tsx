@@ -79,7 +79,7 @@ export function VirtualChatStream({
     onSetChatMessage,
     onGetWorldbook,
     onReplaceWorldbook,
-    replyId, jumpRequest, jumpMode, onReadingActivity, onReplyPosition,
+    replyId, jumpTarget, jumpRequest, jumpMode, onReadingActivity, onReplyPosition,
 }: VirtualChatStreamProps) {
     const allMessages = workspaceStore.useStore(state => state.messages);
     const branchEpoch = workspaceStore.useStore(state => state.branchEpoch);
@@ -262,13 +262,14 @@ export function VirtualChatStream({
             onReplyPosition('none');
             return;
         }
-        if (!replyId) return;
+        const destination=jumpTarget??replyId;
+        if (!destination) return;
         explicitLatest.current = false;
         const data = navigationRef.current;
-        const index = data.messages.findIndex(node => node.id === replyId);
+        const index = data.messages.findIndex(node => node.id === destination);
         if (index < 0) return;
         stopRestoring();
-        const existing = [...container.querySelectorAll<HTMLElement>('[data-message-id]')].find(row => row.dataset.messageId === replyId);
+        const existing = [...container.querySelectorAll<HTMLElement>('[data-message-id]')].find(row => row.dataset.messageId === destination);
         if (existing) {
             const top = Math.max(0, container.scrollTop + existing.getBoundingClientRect().top - container.getBoundingClientRect().top - 14);
             container.scrollTo({ top, behavior });
@@ -280,7 +281,7 @@ export function VirtualChatStream({
         // The target may be outside the virtual window until the first scroll.
         let pending = 0;
         const align = (attempt: number) => {
-            const target = [...container.querySelectorAll<HTMLElement>('[data-message-id]')].find(row => row.dataset.messageId === replyId);
+            const target = [...container.querySelectorAll<HTMLElement>('[data-message-id]')].find(row => row.dataset.messageId === destination);
             if (target) {
                 const top = Math.max(0, container.scrollTop + target.getBoundingClientRect().top - container.getBoundingClientRect().top - 14);
                 container.scrollTo({ top, behavior });
@@ -289,7 +290,7 @@ export function VirtualChatStream({
         };
         pending = requestAnimationFrame(() => align(0));
         return () => cancelAnimationFrame(pending);
-    }, [replyId, jumpRequest, jumpMode, onReplyPosition, stopRestoring]);
+    }, [replyId, jumpTarget,jumpRequest, jumpMode, onReplyPosition, stopRestoring]);
 
     useEffect(() => {
         const container = containerRef.current;

@@ -15,14 +15,20 @@ import { appendMvuRepair, buildMvuRepairTask, markMvuUpdateUnapplied } from '../
 import _ from 'lodash';
 import { findUpdateMarkupBlocks, mvuUpdateStart } from '../../pipeline/mvu-markup';
 import { getSchemaValues } from '../../registry/schema-registry';
-import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
+import { DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
+import { effectiveContextLimit } from '../../pipeline/context-budget';
+import { scheduleSceneArchive, scenePath, recordStoryBudget } from './scene-memory';
+import { pageIn } from './page-in';
+import { appendRecallTail } from '../../pipeline/episodic-recall';
 import { estimateTokenCount, prepareTokenCounter, type TokenizerSelection } from '../../pipeline/token-counter';
-import { estimateTokenDelta, readSwipeMetrics, setSwipeMetrics, tokenDisplayBucket } from '../../pipeline/message-metrics';
+import { completionMetrics, estimateTokenDelta, readSwipeMetrics, setSwipeMetrics, tokenDisplayBucket } from '../../pipeline/message-metrics';
 import { scopedVariableStore, getScopedVariables } from '../scoped-variable-store';
 import { activePath, swipeId } from '../chat-tree';
 import type { BranchState } from '../branch-state';
 import { messageRef, settled } from '../../plugins/native/story-port';
 import { nativeGenerationContributions, notifyNativeReplySaved } from '../../plugins/native/host';
+import { holdGeneration } from '../../core/android-generation';
+import { clearAndroidDraft, draftReceiver } from './android-draft';
 import { hasNsfwCheckpointListener, notifyCheckpoint } from '../../plugins/native/host';
 import { closedParagraphs, startGeneration } from '../../plugins/native/checkpoints';
 import { prepareNativePrompt, readNativeAfterScan } from '../../plugins/native/generation-stages';
@@ -226,7 +232,7 @@ export async function repairLastMvuMessage(direction = ''): Promise<string> {
     return preview ? applyMvuRepair(preview) : '当前变量无需增量校正。';
 }
 
-async function generateFreeReply(userText: string | undefined, regenerate: boolean): Promise<string> {
+async function generateFreeReply(userText: string | undefined, regenerate: boolean, progress: (tokens: number) => void): Promise<string> {
     const state = workspaceStore.getState();
     const settings = getSchemaValues();
     const connection = getFreeChatConnection(state, settings);
@@ -253,7 +259,7 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
         const count = await prepareTokenCounter(connection.model, (settings['sampler.tokenizer'] ?? 'auto') as TokenizerSelection);
         controller.signal.throwIfAborted();
         const parameters = presetSamplingParameters(NO_PRESET, settings);
-        let remaining = Number(settings['sampler.context_max_tokens'] ?? DEFAULT_CONTEXT_TOKENS) - Number(parameters.max_tokens ?? DEFAULT_RESPONSE_TOKENS) - 3;
+        let remaining = effectiveContextLimit(settings) - Number(parameters.max_tokens ?? DEFAULT_RESPONSE_TOKENS) - 3;
         const messages: import('../../types').AssembledPromptMessage[] = [];
         for (let index = path.length - 1; index >= 0; index--) {
             const { id: sourceId, role, content } = path[index];
@@ -285,10 +291,13 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
         placeholder = true;
         let lastBucket = -1, lastMetricsAt = 0;
         const result = await streamLlmCompletion({ ...connection, messages, parameters, stream: settings['api.stream'] !== false,
+            contextBudget: { limit: effectiveContextLimit(settings), response: DEFAULT_RESPONSE_TOKENS, historyIds: messages.map(message => message.sourceId) },
+            prepareAndroidDraft: draftReceiver({chat:state.activeChatId, message:id, source:connection.source, stream:settings['api.stream'] !== false}),
             signal: controller.signal, requireReplyText: true, onToken: (text, thought = '') => {
                 if (controller.signal.aborted) return;
                 content += text; reasoning += thought;
                 streamedOutputTokens += estimateTokenDelta(text) + estimateTokenDelta(thought);
+                progress(streamedOutputTokens);
                 const nextBucket = tokenDisplayBucket(streamedOutputTokens);
                 const now = Date.now();
                 const shouldSyncMetrics = nextBucket !== lastBucket && (lastBucket <= 0 || now - lastMetricsAt >= 400);
@@ -306,7 +315,6 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
         content = result.content; reasoning = result.reasoning;
         const durationMs = Math.max(100, Date.now() - generationStartedAt);
         const estimatedFallback = Math.max(Math.ceil(streamedOutputTokens), estimateTokenCount(content) + (reasoning ? estimateTokenCount(reasoning) : 0));
-        const primaryOutputTokens = result.usage?.outputTokens ?? estimatedFallback;
         const candidates = (result.candidates ?? [result]).map(({ content, reasoning }) => ({ content, reasoning }));
         workspaceStore.setState(draft => {
             if (result.usage?.promptTokens && result.usage.promptTokens > 0 && parent?.role === 'user') {
@@ -316,9 +324,9 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
             const reply = draft.messages.at(-1)!;
             reply.extra = undefined;
             for (const [candidateIndex, candidate] of candidates.entries()) {
-                const outputTokens = candidateIndex === 0 ? primaryOutputTokens
+                const outputTokens = candidateIndex === 0 ? estimatedFallback
                     : estimateTokenCount(candidate.content) + (candidate.reasoning ? estimateTokenCount(candidate.reasoning) : 0);
-                reply.extra = setSwipeMetrics(reply, candidateIndex, { durationMs, outputTokens, startedAt: undefined });
+                reply.extra = setSwipeMetrics(reply, candidateIndex, { durationMs, ...completionMetrics(result.usage,outputTokens,candidates.length===1), startedAt: undefined });
             }
             Object.assign(reply, { content, reasoning, swipes: candidates, updatedAt: Date.now() });
         });
@@ -332,7 +340,7 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
                 const reply = draft.messages.at(-1)!;
                 const durationMs = Math.max(100, Date.now() - generationStartedAt);
                 const outputTokens = Math.max(Math.ceil(streamedOutputTokens), estimateTokenCount(content) + (reasoning ? estimateTokenCount(reasoning) : 0));
-                reply.extra = setSwipeMetrics({ ...reply, extra: undefined }, 0, { durationMs, outputTokens });
+                reply.extra = setSwipeMetrics({ ...reply, extra: { tipsy_generation_incomplete: true, tipsy_generation_terminal: { swipe: 0, phase: stopped ? 'stopped' : 'error', detail: stopped ? '' : String(error) } } }, 0, { durationMs, outputTokens });
                 Object.assign(reply, { content, reasoning, swipes: [{ content, reasoning }], updatedAt: Date.now() });
             } else {
                 draft.messages.pop();
@@ -345,7 +353,8 @@ async function generateFreeReply(userText: string | undefined, regenerate: boole
     } finally {
         activeAbortController = null;
         workspaceStore.setState({ isGenerating: false, streamingReasoning: '' });
-        persistWorkspace();
+        await persistWorkspaceNow();
+        await clearAndroidDraft(id);
     }
 }
 
@@ -366,7 +375,10 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         const current = workspaceStore.getState();
         if (current.activeChatId !== startingState.activeChatId || current.isGenerating) return '';
     }
-    if (startingState.sessionKind === 'free') return generateFreeReply(userText, generationType === 'regenerate');
+    if (startingState.sessionKind === 'free') {
+        const release = holdGeneration('story');
+        try { return await generateFreeReply(userText, generationType === 'regenerate', release.progress); } finally { await release(); }
+    }
     if (!getActiveCharacter().id) throw new Error('请先从馆藏选择一个故事。');
     if (workspaceStore.getState().isGenerating) return '';
     requireCompatibilityRouteReady();
@@ -374,6 +386,11 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
     if (workspaceStore.getState().isGenerating) return '';
     const generationStartedAt = Date.now();
     finishPhase('等待存档、连接与路线就绪');
+    const release = holdGeneration('story');
+    try { return await generateStoryTurn(userText, generationType, generationStartedAt, finishPhase, release.progress); } finally { await release(); }
+}
+
+async function generateStoryTurn(userText: string | undefined, generationType: 'regenerate' | 'normal', generationStartedAt: number, finishPhase: (stage: string) => void, progress: (tokens: number) => void): Promise<string> {
     const controller = new AbortController();
     activeAbortController = controller;
     workspaceStore.setState(draft => { draft.isGenerating = true; });
@@ -557,7 +574,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         stage = '生成回复';
         finishPhase('建立回复与分支快照');
         const streamed = await streamStoryReply(controller, state, assembled, assemblyInput, nativeContributions, placeholderId, floor, summaryChannel,
-            { apiSource, baseUrl, apiKey, model, schemaVals }, generationStartedAt);
+            { apiSource, baseUrl, apiKey, model, schemaVals }, generationStartedAt, progress);
         controller.signal.throwIfAborted();
 
         stage = '应用回复与分支状态';
@@ -611,7 +628,7 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         if (regeneratedNodes?.length && !completed && regeneratedPlaceholderId) {
             const removedGenerated = new Set<string>();
             const currentMessages = workspaceStore.getState().messages;
-            for (const node of currentMessages) if (node.id === regeneratedPlaceholderId) removedGenerated.add(node.id);
+            for (const node of currentMessages) if (node.id === regeneratedPlaceholderId && !node.content.trim()) removedGenerated.add(node.id);
             for (let changed = true; changed;) {
                 changed = false;
                 for (const node of currentMessages) if (node.parentId && removedGenerated.has(node.parentId) && !removedGenerated.has(node.id)) { removedGenerated.add(node.id); changed = true; }
@@ -655,10 +672,10 @@ export async function sendUserMessageAndGenerate(userText?: string, generationTy
         if (completed) {
             const view = readNativeStory();
             if (reply) {
-                void persistWorkspaceNow().then(() => notifyNativeReplySaved(view, reply, generationType))
+                await persistWorkspaceNow().then(async () => { scheduleSceneArchive(state.activeChatId, placeholderId); await clearAndroidDraft(placeholderId); await notifyNativeReplySaved(view, reply, generationType); })
                     .catch(error => {checkpointCycle.fail();setStatusBanner(`保存失败：${error instanceof Error ? error.message : String(error)}`);});
-            } else {checkpointCycle.fail();persistWorkspace();}
-        } else {checkpointCycle.fail();persistWorkspace();}
+            } else {checkpointCycle.fail();await persistWorkspaceNow();await clearAndroidDraft(placeholderId);}
+        } else {checkpointCycle.fail();await persistWorkspaceNow();await clearAndroidDraft(placeholderId);}
     }
     schedulePreview();
     return resultContent;
@@ -668,6 +685,7 @@ async function prepareStoryPrompt(prepared: { injections?: AssemblePromptInput['
     generationType: 'normal' | 'regenerate', controller: AbortController, finishPhase: (stage: string) => void) {
     let assembled: AssembledPromptResult;
     let nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>;
+    const originalState = workspaceStore.getState();
     const assemblyInput = createPromptAssemblyInput(prepared.injections);
     finishPhase('复制本轮提示词输入');
     assemblyInput.interceptedHistory = prepared.interceptedHistory;
@@ -679,6 +697,7 @@ async function prepareStoryPrompt(prepared: { injections?: AssemblePromptInput['
     try {
         [assembled, nativeContributions] = await Promise.all([runPromptPipelineAsync(assemblyInput, controller.signal, false, readNativeAfterScan), legacyContributions]);
     } finally { stages?.close(); }
+    if ((assembled.recallBeforeFloor ?? 0) > 1) assemblyInput.recallVersion = scenePath(originalState).version;
     finishPhase('世界书、历史、分词与插件组装');
     await commitPromptTask(assembled, assemblyInput, controller.signal);
     finishPhase('校验并保存提示词状态');
@@ -735,7 +754,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
     assemblyInput: AssemblePromptInput, nativeContributions: Awaited<ReturnType<typeof nativeGenerationContributions>>,
     placeholderId: string, floor: number, summaryChannel: StorySummaryChannel,
     connection: { apiSource: string; baseUrl: string; apiKey: string; model: string; schemaVals: ReturnType<typeof getSchemaValues> },
-    generationStartedAt: number): Promise<StoryStreamResult> {
+    generationStartedAt: number, progress: (tokens: number) => void): Promise<StoryStreamResult> {
     const { apiSource, baseUrl, apiKey, model, schemaVals } = connection;
     let previewSummary = new StorySummaryChannel(summaryChannel.tag);
     const checkpoints = [{ nsfwMode: false, count: 0, midFired: false }];
@@ -755,6 +774,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
             controller.signal.throwIfAborted();
             built += chunk;
             streamedOutputTokens += estimateTokenDelta(chunk);
+            progress(streamedOutputTokens);
             const nextBucket = tokenDisplayBucket(streamedOutputTokens);
             workspaceStore.setState((draft) => {
                 const target = draft.messages.find((m) => m.id === placeholderId);
@@ -795,7 +815,12 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         if (spresetResult.spresetApplied && spresetResult.spresetRequest) {
             const rewritten = spresetResult.spresetRequest;
             if (Array.isArray(rewritten.messages)) {
-                finalMessages = rewritten.messages as CompletionRequestMessage[];
+                const original = new Map<string, AssembledChatMessage | null>();
+                buildSPresetDraftMessages(preparedMessages).forEach((message, index) => {
+                    const key = JSON.stringify(message);
+                    original.set(key, original.has(key) ? null : preparedMessages[index]);
+                });
+                finalMessages = rewritten.messages.map(message => original.get(JSON.stringify(message)) ?? message) as CompletionRequestMessage[];
             }
             for (const key of ['tools', 'tool_choice', 'toolConfig', 'response_format', 'json_schema']) {
                 if (rewritten[key] !== undefined) finalParameters[key] = rewritten[key];
@@ -833,8 +858,11 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         controller.signal.throwIfAborted();
     }
 
+    finalMessages = appendRecallTail(finalMessages, await pageIn(assemblyInput, assembled, resolvedModel, controller.signal));
+
     const emitStreamingProgress = (nextContent: string | null, deltaContent: string, deltaReasoning: string, addedTokens = 0) => {
         streamedOutputTokens += addedTokens || (estimateTokenDelta(deltaContent) + estimateTokenDelta(deltaReasoning));
+        progress(streamedOutputTokens);
         const nextBucket = tokenDisplayBucket(streamedOutputTokens);
         const now = Date.now();
         const shouldSyncMetrics = nextBucket !== lastBucket && (lastBucket <= 0 || now - lastMetricsAt >= 400);
@@ -882,7 +910,12 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         publishNativeGenerationProgress(placeholderId, floor, node?.content ?? '', current.streamingReasoning);
     };
 
+    let recordUsage:ReturnType<typeof recordStoryBudget> | undefined;
     const result = await streamStoryWithNativeTools({
+        onRequestBudget:(used,limit)=>{recordUsage=recordStoryBudget(state,used,limit);},
+        contextBudget: { limit: Math.min(assemblyInput.maxContextTokens!, effectiveContextLimit(schemaVals)), response: assemblyInput.maxResponseTokens!, tokenizer: assemblyInput.tokenizer,
+            historyIds: assemblyInput.messages.map(message => message.id), latestUserId: assemblyInput.messages.filter(message => message.role === 'user').at(-1)?.id },
+        prepareAndroidDraft: !spresetProcessor && assemblyInput.generationType !== 'regenerate' ? draftReceiver({chat:state.activeChatId, message:placeholderId, source:apiSource, stream:resolvedStream, summary:summaryChannel.tag, envelope:inline?.envelope}) : undefined,
         source: apiSource,
         baseUrl,
         apiKey,
@@ -890,6 +923,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         messages: finalMessages,
         parameters: finalParameters,
         useSystemPrompt: resolveUseSystemPrompt(activePreset, schemaVals),
+        promptNames: { userName: assemblyInput.userName, charName: assemblyInput.character.name },
         stream: resolvedStream,
         signal: controller.signal,
         ...(spresetProcessor && spresetOutputConfig?.consumeToolCalls ? { requireReplyText: false } : {}),
@@ -934,6 +968,7 @@ async function streamStoryReply(controller: AbortController, state: ReturnType<t
         });
     });
 
+    recordUsage?.(result.usage);
     if (spresetProcessor) {
         const rawCandidates = result.candidates ?? [result];
         const finalizedCandidates = rawCandidates.map((candidate, index) => {
@@ -1066,8 +1101,8 @@ async function settleStoryCandidates(result: StoryStreamResult, summaryChannel: 
                 target.swipes[index] = { content, reasoning, extra: { reasoning_signature: candidate.reasoning_signature, tool_calls: candidate.tool_calls } };
                 if(savedDirection) ((target.nativeAttachments ??= {})[swipeId(target,index)] ??= {})[savedDirection.id]=savedDirection.record;
                 const fallbackTokens = estimateTokenCount(candidate.content) + (candidate.reasoning ? estimateTokenCount(candidate.reasoning) : 0);
-                const outputTokens = index === 0 ? (result.usage?.outputTokens ?? Math.max(estimatedFromStream, fallbackTokens)) : fallbackTokens;
-                target.extra = setSwipeMetrics(target, index, { durationMs, outputTokens, startedAt: undefined });
+                const estimate = index === 0 ? Math.max(estimatedFromStream, fallbackTokens) : fallbackTokens;
+                target.extra = setSwipeMetrics(target, index, { durationMs, ...completionMetrics(result.usage,estimate,candidates.length===1), startedAt: undefined });
                 const summary = summaries[index];
                 if (summary.summary && summary.source) (target.storySummaries ??= {})[swipeId(target, index)] = {
                     text: summary.summary, source: summary.source, contentHash: summaryContentHash(content),

@@ -8,7 +8,7 @@ import { previousAttachment } from './attachment-record';
 import { LUMINA_PLUGIN_ID } from './lumina-profile';
 
 export async function attachmentContext(plugin:InstalledPlugin,view:StoryView,author:unknown[]):Promise<AttachmentContext> {
-    const [device,choices,sources]=await Promise.all([loadPluginDevice(plugin),connectionChoices(false),visualSources(resolveContentMode(plugin.manifest.id===LUMINA_PLUGIN_ID && plugin.settings.nsfw_mode))]);
+    const [device,choices,sources]=await Promise.all([loadPluginDevice(plugin),connectionChoices(false,plugin.manifest.id),visualSources(resolveContentMode(plugin.manifest.id===LUMINA_PLUGIN_ID && plugin.settings.nsfw_mode))]);
     const route=view.storage?.[plugin.manifest.id],today=new Date();
     let prior:Json|null=null;
     const recentAssistantFloors:number[]=[],availableMessages:AttachmentContext['availableMessages']=[];

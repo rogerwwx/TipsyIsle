@@ -12,6 +12,26 @@ const {generateImage}=await fixture(`export {generateImage} from './src/plugins/
     '../../core/native-runtime':`export const platformFetch=(...args)=>globalThis.fetch(...args);export const isNativeRuntime=()=>false`,
     './connections':`export const httpEndpoint=value=>new URL(value)`, './media-ref':`export const resolveReference=async(owner, ref)=>{if(ref.id==='unsupported-vibe')throw new Error('unsupported reference was read');return new Blob(['reference'],{type:'image/png'});}`, './media':`export const mediaLimit=20*1024*1024`,
 });
+test('director policies migrate atomically once and affect only the authorized owner after restart',async()=>{
+    const id='dev.tipsy-isle.lumina-director',key='native_plugin_model_connections',policyKey='lumina_connection_policies_v1';
+    const row={label:'图片',kinds:['image'],model:'custom',providerKind:'openai',source:'openai',baseUrl:'https://example.com',apiKey:'private'};
+    const disk={[key]:[{...row,id:'a',maxRefImages:3,supportsComboRef:true,backendCapabilities:{backendProfile:'gpt-image'}},{...row,id:'b'}]},writes=[];
+    globalThis.__studioDisk={loadSnapshot:async(key,fallback)=>structuredClone(disk[key]??fallback),saveSnapshots:async(next)=>{writes.push(Object.keys(next));Object.assign(disk,JSON.parse(JSON.stringify(next)));}};
+    const start=(nonce)=>fixture(`export * from './src/plugins/native/connections';export const boot=${nonce}`,{
+        '../../core/platform-bridge':`export const detectRuntimeFlavor=async()=>'browser-offline';export const platformStorage=globalThis.__studioDisk`,
+        '../../compatibility/mvu-connection':`export const resolveMvuConnection=()=>({})`,'../../registry/schema-registry':`export const getSchemaValues=()=>({})`,
+        '../../store/persistence':`let tail=Promise.resolve();export const enqueuePersistentOperation=fn=>tail=tail.then(fn,fn)`,
+    });
+    try{const first=await start(1);await first.loadConnections();assert.deepEqual(writes,[[key,policyKey]]);assert.equal(disk[key][0].maxRefImages,undefined);assert.equal(disk[key][0].apiKey,'private');
+        await first.saveDirectorPolicy('b',{maxRefImages:2},true);await Promise.all([first.saveDirectorPolicy('a',{maxRefImages:4}),first.saveDirectorPolicy('b',{supportsComboRef:true})]);
+        const second=await start(2),before=writes.length;await second.loadConnections();assert.equal(writes.length,before);
+        const choices=await second.connectionChoices(false,id);assert.deepEqual(choices.map(item=>[item.id,item.maxRefImages,item.supportsComboRef]),[['b',2,true],['a',4,true]]);
+        assert.equal(choices[1].backendCapabilities.backendProfile,'gpt-image');assert.ok(!JSON.stringify([choices,disk[policyKey]]).includes('private'));
+        assert.equal((await second.authorizedConnection('b','image',['b'],id)).maxRefImages,2);await assert.rejects(second.authorizedConnection('b','image',['a'],id));
+        assert.equal((await second.connectionChoices(false,'another-plugin'))[0].maxRefImages,undefined);
+        await second.saveDirectorPolicy('a',{maxRefImages:undefined});assert.equal(disk[policyKey].byId.a.maxRefImages,undefined);
+    }finally{delete globalThis.__studioDisk;}
+});
 test('all image adapters perform their expected HTTP exchange and preserve the WebUI seed',async t=>{
     const image='aW1hZ2U=',zip=zipSync({'frame.png':Buffer.from('image')});
     const routes=[];t.mock.method(globalThis,'fetch',async(url,init)=>{const path=new URL(url).pathname;const data=init.body instanceof FormData?init.body:init.body&&JSON.parse(init.body);routes.push(path);
@@ -42,7 +62,7 @@ test('NovelAI V5 sends structured characters and compatible parameters to the ZI
         kind: 'image', connection: 'nai', prompt: 'a storm over the harbor', negativePrompt: 'city lights', seed: 7,
         actors: [{ name: 'Lin', prompt: 'silver hair, black raincoat', negativePrompt: 'hat', center,
             reference: { source: 'media', id: 'person' } }],
-        references: ['style', 'composition'].map(role => ({ role, image: { source: 'media', id: 'unsupported-vibe' } })),
+        references: [{ role: 'composition', image: { source: 'media', id: 'unsupported-vibe' } }],
     };
     for (const [model, medium] of [
         ['nai-diffusion-5-full', false], ['nai-diffusion-5-curated', false], ['nai-diffusion-5-full-medium', true],
@@ -53,30 +73,51 @@ test('NovelAI V5 sends structured characters and compatible parameters to the ZI
         const request = requests.at(-1);
         const params = request.parameters;
         assert.equal(request.model, model);
-        assert.equal(request.input, data.prompt);
+        assert.equal(request.input, medium ? data.prompt : `${data.prompt}, very aesthetic, masterpiece, no text`);
         assert.equal(params.params_version, 4);
-        assert.equal(params.steps, medium ? 14 : 23);
+        assert.equal(params.steps, medium ? 14 : model.endsWith('-curated') ? 23 : 28);
+        assert.equal(params.scale, medium ? 7 : 5.5);
         assert.equal(params.sampler, 'k_euler_ancestral');
         assert.equal(params.cfg_rescale, 0);
         assert.equal(params.noise_schedule, 'karras');
         assert.equal(params.seed, 7);
-        assert.deepEqual(params.v4_prompt, { caption: { base_caption: data.prompt,
+        assert.deepEqual(params.v4_prompt, { caption: { base_caption: request.input,
             char_captions: [{ char_caption: data.actors[0].prompt, centers: [center] }] }, use_coords: true, use_order: true });
         assert.equal(params.negative_prompt, params.v4_negative_prompt.caption.base_caption);
         if (medium) {
             assert.match(params.negative_prompt, /^lowres, artistic error.*blank page$/);
             assert.ok(!params.negative_prompt.includes(data.negativePrompt));
         } else {
-            assert.equal(params.negative_prompt, data.negativePrompt);
+            assert.match(params.negative_prompt,/^lowres, artistic error,.*flat color, simple background, city lights$/);
         }
         assert.deepEqual(params.v4_negative_prompt.caption.char_captions, [{ char_caption: medium ? '' : 'hat', centers: [center] }]);
         assert.deepEqual(params.director_reference_images, [Buffer.from('reference').toString('base64')]);
         assert.deepEqual(params.director_reference_secondary_strength_values, [0]);
-        assert.equal(params.director_reference_descriptions[0].caption.base_caption, 'character');
+        assert.deepEqual(params.director_reference_strength_values, [medium ? 0.8 : 0.9]);
+        assert.equal(params.director_reference_descriptions[0].caption.base_caption, medium ? 'character' : 'character&style');
         assert.ok(!Object.keys(params).some(key => key.startsWith('reference_')));
     }
     assert.equal(warn.mock.callCount(), 0);
     assert.equal(requests.length, 3);
+});
+
+test('NovelAI V5 uses only one automatic style anchor and honours an explicitly provided style', async t => {
+    const requests=[];
+    t.mock.method(globalThis,'fetch',async (_url,init)=>{
+        requests.push(JSON.parse(init.body).parameters);
+        return new Response(zipSync({'frame.png':Buffer.from('image')}));
+    });
+    const character = id => ({role:'character',image:{source:'media',id}});
+    const first = [character('primary'),{...character('secondary'),weight:0.72}];
+    const second = [...first,{role:'style',image:{source:'media',id:'style'}}];
+    for (const references of [first,second]) {
+        await generateImage({baseUrl:'https://image.example',providerKind:'novelai',model:'nai-diffusion-5-full'}, {
+            kind:'image',connection:'nai',prompt:'original harbor, masterpiece, very aesthetic, no text',references,
+        },'owner',['media.manage'],new AbortController().signal);
+    }
+    assert.deepEqual(requests.map(params=>params.director_reference_descriptions.map(item=>item.caption.base_caption)),[['character&style','character'],['character','character','style']]);
+    assert.deepEqual(requests.map(params=>params.director_reference_strength_values),[[0.9,0.72],[0.9,0.72,0.9]]);
+    assert.ok(requests.every(params=>!params.reference_image_multiple && params.v4_prompt.caption.base_caption==='original harbor, very aesthetic, masterpiece, no text'));
 });
 
 test('NovelAI V5 connection summaries correct capabilities for already saved connections', async () => {
@@ -93,7 +134,7 @@ test('NovelAI V5 connection summaries correct capabilities for already saved con
     assert.equal(connectionSummary({ ...connection, model: 'nai-diffusion-5-curated' }).backendCapabilities.backendProfile, 'nai5');
     assert.equal(connectionSummary({ ...connection, providerKind: 'openai', model: 'nano-banana-2' }).backendCapabilities.backendProfile, 'gemini-image');
     assert.deepEqual(connectionSummary({ ...connection, model: 'nai-diffusion-5-full-medium' }).imageCapabilities, expected);
-    assert.deepEqual(connectionSummary({ ...connection, model: 'nai-diffusion-5-full' }).imageCapabilities, [...expected, 'negativePrompt']);
+    assert.deepEqual(connectionSummary({ ...connection, model: 'nai-diffusion-5-full' }).imageCapabilities, [...expected, 'negativePrompt', 'styleReference']);
     assert.deepEqual(connectionSummary({ ...connection, model: 'nai-diffusion-4-5-full' }).imageCapabilities, connection.imageCapabilities);
 });
 
@@ -519,6 +560,7 @@ test('image RPCs check job and resource grants; sharing pixels does not share th
         './asset-data':`export const assetGrant=()=>'', assetRead=()=>{}`,
         './media-ref':`export const resolveReference=async(owner,ref)=>new Blob([owner==='example:fp' ? 'ok' : ''],{type:'image/png'})`,
         './background-store':`export const requestResult=async value=>value,transactionDone=async()=>{},backgroundDb=async()=>({transaction:()=>({objectStore:store=>({get:id=>store==='media'?{owner:'example:fp',readers:['reader:fp']}:{model:'test',sections:[{label:'positive',text:'portrait'}]}})})})`,
+        './background-media':`export const backgroundMediaRpc=()=>{throw Error('unexpected background queue access')}`,
         ...Object.fromEntries(['./events','./story-data','./addressed-storage','./transactions','../../store/workspace-store','./index-client','./connections','./tasks','./reclaim'].map(name=>[name,'export {};']))
     });
     const read=(method,args,mode,grants,id='example')=>api.callPlatform(method,args,{

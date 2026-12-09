@@ -8,6 +8,14 @@ import type { ImagePromptReceipt } from './image-protocol';
 
 export const mediaLimit = 20 * 1024 * 1024;
 const totalLimit = 1024 * 1024 * 1024, maxItems = 2048;
+export async function validateImageFile(file: File): Promise<'image/png' | 'image/jpeg' | 'image/webp'> {
+    if (!file.size || file.size > mediaLimit) throw new Error('请选择不超过 20 MiB 的图片。');
+    const header = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    if (header[0] === 0xff && header[1] === 0xd8) return 'image/jpeg';
+    if (header[0] === 137 && header[1] === 80 && header[2] === 78 && header[3] === 71) return 'image/png';
+    if (String.fromCharCode(...header.slice(0, 4)) === 'RIFF' && String.fromCharCode(...header.slice(8, 12)) === 'WEBP') return 'image/webp';
+    throw new Error('请选择 PNG、JPEG 或 WebP 图片。');
+}
 export async function transcodeToWebP(blob:Blob, quality=.90) {
     if(blob.type==='image/webp')return blob;
     const bitmap=await createImageBitmap(blob);
@@ -26,17 +34,25 @@ export function deleteMediaRecords(tx: IDBTransaction, id: string) {
     blobs.delete(id);
     blobs.delete(promptKey(id));
 }
-export async function saveMedia(owner: string, name: string, blob: Blob, signal?: AbortSignal, promptReceipt?: ImagePromptReceipt) {
+export async function saveMedia(owner: string, name: string, blob: Blob, signal?: AbortSignal, promptReceipt?: ImagePromptReceipt, stableId?: string) {
     if (!blob.size || blob.size > mediaLimit) throw new PluginApiError('QUOTA_EXCEEDED', '媒体文件必须小于 20 MiB');
     const db = await backgroundDb(); signal?.throwIfAborted();
     const tx = db.transaction(['media', 'blobs'], 'readwrite'), done = transactionDone(tx);
     const store = tx.objectStore('media');
+    if (stableId) {
+        const previous = await requestResult<StoredMedia | undefined>(store.get(stableId));
+        if (previous) {
+            await done;
+            if (previous.owner !== owner) throw missing('媒体');
+            return project(previous);
+        }
+    }
     const items: StoredMedia[] = await requestResult(store.index('owner').getAll(owner));
     if (items.length >= maxItems || items.reduce((size, row) => size + row.size, blob.size) > totalLimit) {
         await done; throw new PluginApiError('QUOTA_EXCEEDED', '插件媒体空间已满');
     }
     signal?.throwIfAborted();
-    const item: StoredMedia = { id: crypto.randomUUID(), owner, name: name.slice(0, 160), size: blob.size, mime: contentType(blob.type), readers: [] };
+    const item: StoredMedia = { id: stableId ?? crypto.randomUUID(), owner, name: name.slice(0, 160), size: blob.size, mime: contentType(blob.type), readers: [] };
     store.add(item);
     const blobs = tx.objectStore('blobs');
     blobs.add(blob, item.id);

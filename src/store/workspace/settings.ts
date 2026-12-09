@@ -8,12 +8,14 @@ import { workspaceStore } from './state';
 import { getActivePreset } from './library';
 import { schedulePreview } from './prompt';
 import { clearStreamProjectors } from './message-display';
+import { watermarks } from '../../pipeline/scene-arcs';
 
 export async function saveSettingsEdits(values: Record<string, unknown>, streamModes: Record<string, StreamDisplayMode>, extensions: Record<string, boolean>): Promise<void> {
     await enqueuePersistentOperation(async () => {
         await waitForReplicaCommit();
         const oldSettings = schemaRegistryStore.getState(), oldWorkspace = workspaceStore.getState(), oldVariables = scopedVariableStore.getState();
         const effectiveValues = syncActiveProfileInSettingsPatch(oldSettings.values, values);
+        if ('memory.high' in values || 'memory.low' in values) watermarks(values['memory.high'] ?? oldSettings.values['memory.high'], values['memory.low'] ?? oldSettings.values['memory.low']);
         await persistStateTransaction(() => batchReactiveUpdates(() => {
             setSchemaValues(effectiveValues, false);
             workspaceStore.setState(draft => {

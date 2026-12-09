@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, type ReactNode } from 'react';
 import { Icon } from './Icon';
+import { createPortal } from 'react-dom';
 
 const openDialogs: HTMLDialogElement[] = [];
 export function topAppDialog(): HTMLDialogElement | undefined {
@@ -11,6 +12,7 @@ export function topAppDialog(): HTMLDialogElement | undefined {
 export function AnchoredDialog({ title, anchor, onClose, children, compact = false, fitContent = false, closeDisabled = false, welcome = false, centered = false, className = '', surface = 'dialog', id }: { title: string; anchor: HTMLElement; onClose: () => void; children: ReactNode; compact?: boolean; fitContent?: boolean; closeDisabled?: boolean; welcome?: boolean; centered?: boolean; className?: string; surface?: 'dialog' | 'sidebar' | 'fullscreen' | 'sheet'; id?: string }) {
     const ref = useRef<HTMLDialogElement>(null);
     const motion = useRef<Animation>();
+    const closeTimer=useRef<ReturnType<typeof setTimeout>>();
     const closing = useRef(false);
     const close = () => {
         if (closing.current || closeDisabled) return;
@@ -21,10 +23,12 @@ export function AnchoredDialog({ title, anchor, onClose, children, compact = fal
         motion.current?.cancel();
         dialog.classList.add('is-closing');
         const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-        motion.current = dialog.animate([from, { opacity: 0, transform: reduced ? 'none' : surface === 'sidebar' ? 'translateX(24px)' : surface === 'sheet' ? 'translateY(32px)' : 'translateY(8px) scale(.985)', filter: 'none' }], { duration: reduced ? 100 : 160, easing: 'ease-in', fill: 'forwards' });
-        motion.current.onfinish = () => {
+        const finish = () => {
             dialog.close(); window.dispatchEvent(new Event('tipsy-dialog-change')); onClose(); if (anchor.isConnected) anchor.focus({ preventScroll: true });
         };
+        if(surface==='sheet'){if(reduced)finish();else closeTimer.current=setTimeout(finish,180);return;}
+        motion.current = dialog.animate([from, { opacity: 0, transform: reduced ? 'none' : surface === 'sidebar' ? 'translateX(24px)' : 'translateY(8px) scale(.985)', filter: 'none' }], { duration: reduced ? 0 : 160, easing: 'ease-in', fill: 'forwards' });
+        motion.current.onfinish = finish;
     };
     useLayoutEffect(() => {
         const dialog = ref.current!;
@@ -53,24 +57,27 @@ export function AnchoredDialog({ title, anchor, onClose, children, compact = fal
         const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
         const rect = anchor.getBoundingClientRect(), bounds = dialog.getBoundingClientRect();
         dialog.style.transformOrigin = anchor === document.body ? '50% 45%' : `${Math.max(0, Math.min(bounds.width, rect.left + rect.width / 2 - bounds.left))}px ${Math.max(0, Math.min(bounds.height, rect.top + rect.height / 2 - bounds.top))}px`;
-        motion.current = dialog.animate(reduced ? [{ opacity: .5 }, { opacity: 1 }] : [
-            { opacity: 0, transform: surface === 'sidebar' ? 'translateX(28px)' : surface === 'sheet' ? 'translateY(40px)' : 'translateY(20px) scale(.965)', filter: compact ? 'blur(3px)' : 'none' },
+        if(surface!=='sheet')motion.current = dialog.animate(reduced ? [{ opacity: .5 }, { opacity: 1 }] : [
+            { opacity: 0, transform: surface === 'sidebar' ? 'translateX(28px)' : 'translateY(20px) scale(.965)', filter: compact ? 'blur(3px)' : 'none' },
             { opacity: 1, transform: 'none', filter: 'none' },
-        ], { duration: reduced ? 100 : welcome ? 520 : 360, easing: 'cubic-bezier(.16,1,.3,1)' });
+        ], { duration: reduced ? 0 : welcome ? 520 : 360, easing: 'cubic-bezier(.16,1,.3,1)' });
         window.addEventListener('resize', position);
         return () => {
             motion.current?.cancel();
+            clearTimeout(closeTimer.current);
             window.removeEventListener('resize', position); dialog.close();
             const index = openDialogs.indexOf(dialog); if (index >= 0) openDialogs.splice(index, 1);
             window.dispatchEvent(new Event('tipsy-dialog-change'));
         };
     }, [anchor, surface]);
-    return <dialog id={id} ref={ref} data-ti-shell={className === 'ttm-appearance-dialog' ? undefined : 'dialog'} data-dialog-surface={surface}
+    const dialog=<dialog id={id} ref={ref} data-ti-shell={className === 'ttm-appearance-dialog' ? undefined : 'dialog'} data-dialog-surface={surface}
         className={`ttm-asset-dialog ${compact ? 'ttm-reader-dialog' : ''} ${className}`} aria-label={title}
         onCancel={event => { event.preventDefault(); event.stopPropagation(); close(); }}
         onKeyDown={event => { if (event.key === 'Escape') event.stopPropagation(); }}
-        onClick={event => { if (event.target === event.currentTarget) { const r = event.currentTarget.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close(); } }}>
+        onPointerDown={event=>event.stopPropagation()} onPointerUp={event=>event.stopPropagation()}
+        onClick={event => { event.stopPropagation(); if (event.target === event.currentTarget) { const r = event.currentTarget.getBoundingClientRect(); if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) close(); } }}>
         <header className="ttm-asset-dialog-heading"><h2>{title}</h2><button type="button" autoFocus className="ttm-icon-btn" disabled={closeDisabled} aria-label={`关闭${title}`} onClick={close}><Icon name="close" /></button></header>
         <div className="ttm-asset-dialog-content">{children}</div>
     </dialog>;
+    return surface==='sheet'?createPortal(dialog,document.body):dialog;
 }

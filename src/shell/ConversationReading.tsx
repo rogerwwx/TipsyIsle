@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { CompatibilityChat } from '../compatibility/CompatibilityChat';
+import { messageRef,sameMessageRef } from '../plugins/native/story-port';
 import { freeChatName } from '../store/chat-archives';
 import { deleteChatMessage, editChatMessage, formatMessageForDisplay, getActiveChatMessages, getActivePersona, isMessageTemplatePending, replaceActiveWorldbookEntries, swipeChatMessage, workspaceStore, type WorkspaceState } from '../store/workspace-store';
 import type { ThemeEngineState } from '../theme/theme-engine';
@@ -43,6 +44,11 @@ export function ConversationReading({
 }: ConversationReadingProps) {
     const [replyPosition, setReplyPosition] = useState<{ id?: string; mode: ReplyJumpMode }>({ mode: 'none' });
     const [jumpRequest, setJumpRequest] = useState(0);
+    const [floorTarget,setFloorTarget]=useState<string>();
+    useEffect(()=>{const jump=(event:Event)=>{const detail=(event as CustomEvent).detail;
+        if(detail?.chat!==state.activeChatId || !activeMessages.some(node=>node.id===detail.target?.messageId && sameMessageRef(messageRef(node),detail.target)))return;
+        setFloorTarget(detail.target.messageId);setJumpMode('reply-start');setJumpRequest(count=>count+1);
+    };window.addEventListener('tipsy-reading-floor',jump);return ()=>window.removeEventListener('tipsy-reading-floor',jump);},[state.activeChatId,activeMessages]);
     const [jumpMode, setJumpMode] = useState<Exclude<ReplyJumpMode, 'none'>>('reply-start');
     const [jumpReveal, setJumpReveal] = useState(false);
     const [lastJumpMode, setLastJumpMode] = useState<Exclude<ReplyJumpMode, 'none'>>('reply-start');
@@ -83,6 +89,7 @@ export function ConversationReading({
     useEffect(() => {
         clearHideTimer();
         setJumpReveal(false);
+        setFloorTarget(undefined);
         setReplyPosition({ mode: 'none' });
     }, [state.activeChatId, clearHideTimer]);
 
@@ -109,7 +116,7 @@ export function ConversationReading({
         <>
             <div ref={illustrationAnchor} className={`ttm-reading-viewport${hasWallpaper && hasStory ? ' ttm-skin-story-surface' : ''}`} data-ti-protected={hasStory ? '' : undefined}>
             {workspaceReady && hasStory && <CompatibilityChat key={state.activeCharacterId} session={state.activeChatId} revision={state} visible={compatibilityView} readingActive={readingActive} extensionPanel={extensionPanel} closeExtensionPanel={closeExtensionPanel}
-                replyId={replyId} jumpRequest={jumpRequest} jumpMode={jumpMode} onReadingActivity={handleReadingActivity} onReplyPosition={reportReplyPosition} />}
+                replyId={replyId} jumpTarget={floorTarget} jumpRequest={jumpRequest} jumpMode={jumpMode} onReadingActivity={handleReadingActivity} onReplyPosition={reportReplyPosition} />}
             {isFree && !activeMessages.length && <section className="ttm-start-page" aria-label={freeChatName}>
                 <h2>想聊点什么？</h2>
                 {needsConnection && <button type="button" className="ttm-btn-secondary" onClick={onOpenConnection}>连接模型</button>}
@@ -119,7 +126,7 @@ export function ConversationReading({
                 key={state.activeChatId}
                 freeChat={isFree}
                 messages={activeMessages}
-                replyId={replyId}
+                replyId={replyId} jumpTarget={floorTarget}
                 jumpRequest={jumpRequest}
                 jumpMode={jumpMode}
                 onReadingActivity={handleReadingActivity}
@@ -157,7 +164,7 @@ export function ConversationReading({
                     if (activeJumpMode === 'none') return;
                     clearHideTimer();
                     pinnedRef.current = false;
-                    setJumpMode(activeJumpMode);
+                    setFloorTarget(undefined);setJumpMode(activeJumpMode);
                     setJumpRequest(value => value + 1);
                     setJumpReveal(false);
                 }}

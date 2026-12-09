@@ -212,9 +212,7 @@
 }
 
 .ti-margin-tab {
-    position: relative;
-    height: 0;
-    z-index: 3;
+    display:block;max-width:100%;margin:8px 0;clear:both;
     text-align: end;
 }
 
@@ -223,7 +221,7 @@
     display: inline-flex;
     align-items: center;
     gap: 0.35em;
-    max-width: 14rem;
+    max-width: min(100%,14rem);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -242,6 +240,7 @@
     color: #7c4912;
     font-size: 0.76rem;
 }
+.ti-margin-tab button span:last-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .ti-margin-preview {
     position: absolute;

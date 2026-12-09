@@ -1,5 +1,7 @@
 import { once } from 'node:events';
 import { createPiNonStreamingFetch } from './pi-non-streaming.mjs';
+import { providerUsage, withStreamUsage } from '../src/core/provider-usage.mjs';
+import { googleSpeakerName, mergeGoogleTurns, prefixGoogleText } from '../src/core/gemini-messages.mjs';
 
 // SDKs stay on the local host and are imported only for the selected protocol.
 const adapters = {
@@ -80,6 +82,15 @@ function formatNamedMessage(message) {
   return message.content ?? '';
 }
 
+function formatGoogleMessage(message, names) {
+  const name = googleSpeakerName(message.name, names);
+  if (!name) return message.content ?? '';
+  if (typeof message.content === 'string') return prefixGoogleText(message.content, name);
+  if (!Array.isArray(message.content)) return '';
+  const firstText = message.content.findIndex(part => part?.type === 'text' && part.text);
+  return message.content.map((part, index) => index === firstText ? { ...part, text: prefixGoogleText(part.text, name) } : part);
+}
+
 function contentParts(content) {
   if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : [];
   return Array.isArray(content) ? content.map(part => ({ ...part })) : [];
@@ -106,13 +117,14 @@ function appendContent(target, incoming) {
  * Aligns message layout with SillyTavern's `convertGooglePrompt` / `convertClaudeMessages`
  * before handing off to pi-ai (which otherwise collapses mid-chat `system` into top-level system).
  */
-export function prepareNativeMessages(rawMessages, model, useSystemPrompt = true) {
+export function prepareNativeMessages(rawMessages, model, useSystemPrompt = true, names) {
   const google = model.api.startsWith('google-');
   const anthropic = model.api === 'anthropic-messages';
   if (!google && !anthropic) return rawMessages;
 
   const allowSysPrompt = useSystemPrompt !== false && !(google && /^gemma-?3/i.test(model.id ?? ''));
   const noPrefillModel = google && /gemini-3\.[67]-flash|gemini-3\.5-flash-lite/i.test(model.id ?? '');
+  const formatMessage = google ? message => formatGoogleMessage(message, names) : formatNamedMessage;
   const rest = rawMessages.map(message => ({ ...message }));
   const leadingSystem = [];
 
@@ -121,8 +133,8 @@ export function prepareNativeMessages(rawMessages, model, useSystemPrompt = true
     while (rest.length > minRemaining && rest[0].role === 'system') {
       const next = rest.shift();
       const text = typeof next.content === 'string'
-        ? formatNamedMessage(next)
-        : contentParts(formatNamedMessage(next)).filter(part => part.type === 'text').map(part => part.text).join('\n\n');
+        ? formatMessage(next)
+        : contentParts(formatMessage(next)).filter(part => part.type === 'text').map(part => part.text).join('\n\n');
       if (text) leadingSystem.push(text);
     }
   }
@@ -139,13 +151,13 @@ export function prepareNativeMessages(rawMessages, model, useSystemPrompt = true
     if (role === 'system') role = 'user';
     else if (role === 'assistant' && noPrefillModel && index === rest.length - 1 && isPlainAssistant) role = 'user';
 
-    const content = formatNamedMessage(message);
+    const content = formatMessage(message);
     const next = { ...message, role, content };
     delete next.name;
 
     const previous = normalized.at(-1);
     const previousPlainAssistant = previous?.role === 'assistant' && !previous.tool_calls?.length && !previous.reasoning_signature && !previous.thoughtSignature && !previous.reasoning_content;
-    const canMergeUser = previous?.role === 'user' && role === 'user';
+    const canMergeUser = anthropic && previous?.role === 'user' && role === 'user';
     const canMergeAssistant = anthropic && previousPlainAssistant && isPlainAssistant && role === 'assistant';
     if (canMergeUser || canMergeAssistant) {
       previous.content = appendContent(previous.content, next.content);
@@ -179,7 +191,7 @@ async function imageContent(url, signal) {
 }
 async function contextFor(payload, model, signal) {
   const { normalizeContext } = await import('@earendil-works/pi-ai/utils/transcript');
-  const preparedMessages = prepareNativeMessages(payload.messages, model, payload.useSystemPrompt);
+  const preparedMessages = prepareNativeMessages(payload.messages, model, payload.useSystemPrompt, payload.promptNames);
   const messages = await Promise.all(preparedMessages.map(async (message, index) => {
     const parts = typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : message.content ?? [];
     const content = await Promise.all(parts.map(part => part.type === 'image_url' ? imageContent(part.image_url.url, signal)
@@ -197,6 +209,9 @@ async function contextFor(payload, model, signal) {
         content.unshift({ type: 'thinking', thinking: thinkMatch[1], thinkingSignature: message.thoughtSignature });
       } else if (message.reasoning_content || message.reasoning_signature) {
         content.unshift({ type: 'thinking', thinking: message.reasoning_content ?? '', thinkingSignature: message.reasoning_signature });
+      } else if (model.api.startsWith('google-') && message.thoughtSignature && !message.tool_calls?.length) {
+        const text = content.find(part => part.type === 'text');
+        if (text) text.textSignature = message.thoughtSignature;
       }
       for (const [toolIdx, tool] of (message.tool_calls ?? []).entries()) {
         let args = {};
@@ -234,6 +249,7 @@ function requestOptions(payload, model, signal) {
     ...(level && !['default', 'auto', 'none', 'off'].includes(level) ? { reasoning: level } : {}),
     onPayload(body) {
       if (google) {
+        if (Array.isArray(body.contents)) body.contents = mergeGoogleTurns(body.contents);
         body.config ??= {};
         for (const [key, native] of Object.entries({ top_p: 'topP', top_k: 'topK', frequency_penalty: 'frequencyPenalty', presence_penalty: 'presencePenalty', seed: 'seed' })) {
           if (parameters[key] !== undefined && !(key === 'top_k' && parameters[key] === 0)) body.config[native] = parameters[key];
@@ -296,7 +312,23 @@ export async function relayProviderCompletion(payload, response, signal) {
   const context = await contextFor(payload, model, signal);
   signal.throwIfAborted();
   if (Number(payload.parameters?.n) > 1) throw new Error('当前原厂协议只支持单个候选，请将预设回复数量设为 1；OpenAI 兼容接口支持多个候选');
-  const stream = adapter.streamSimple(model, context, requestOptions(payload, model, signal));
+  const capture = providerUsage(model.api), options = requestOptions(payload, model, signal);
+  let usage;
+  options.onProviderStreamEvent = packet => { usage = capture(packet); };
+  if (model.api === 'openai-completions' && payload.stream !== false && !Object.hasOwn(payload.parameters ?? {}, 'stream_options') && !Object.hasOwn(payload.includeBody ?? {}, 'stream_options') && !payload.excludeBody?.some(key => key === 'stream_options' || key.startsWith('stream_options.'))) {
+    options.fetch = async (input,init) => {
+      const request=new Request(input,init);
+      if (request.method!=='POST' || !new URL(request.url).pathname.endsWith('/chat/completions')) return fetch(request);
+      const body=await request.clone().json();
+      if (!body.stream) return fetch(request);
+      return withStreamUsage(JSON.stringify([model.baseUrl,model.id]),true, include=>{
+        const headers=new Headers(request.headers);headers.delete('content-length');
+        if(include)body.stream_options={...body.stream_options,include_usage:true};else delete body.stream_options;
+        return fetch(request.url,{method:'POST',headers,body:JSON.stringify(body),signal:request.signal,redirect:request.redirect});
+      },request.signal);
+    };
+  }
+  const stream = adapter.streamSimple(model, context, options);
   const streaming = payload.stream !== false;
   if (streaming) response.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache' });
   const send = async value => { if (!response.write(`data: ${JSON.stringify(value)}\n\n`)) await once(response, 'drain', { signal }); };
@@ -308,11 +340,11 @@ export async function relayProviderCompletion(payload, response, signal) {
     if (event.type === 'done') {
       const result = resultOf(event.message);
       if (streaming) {
-        await send({ choices: [{ delta: { tool_calls: result.tool_calls, reasoning_signature: result.reasoning_signature }, finish_reason: event.reason }] });
+        await send({ usage, choices: [{ delta: { tool_calls: result.tool_calls, reasoning_signature: result.reasoning_signature }, finish_reason: event.reason }] });
         response.end('data: [DONE]\n\n');
       } else {
         response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        response.end(JSON.stringify({ choices: [{ message: { ...result, reasoning_content: result.reasoning }, finish_reason: event.reason }] }));
+        response.end(JSON.stringify({ usage, choices: [{ message: { ...result, reasoning_content: result.reasoning }, finish_reason: event.reason }] }));
       }
       return;
     }

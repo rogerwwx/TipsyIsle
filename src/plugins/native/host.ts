@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import type { ReplyCheckpoint, JobContext, MediaAction } from '../../../packages/plugin-sdk/index.js';
+import type { ReplyCheckpoint, JobContext, MediaAction, MemoryRecallInput } from '../../../packages/plugin-sdk/index.js';
 import { scheduleJob } from './jobs';
+import { androidGenerationAvailable } from '../../core/android-generation';
 import { generationState } from './checkpoints';
 import type { CommandDeclaration, CommandInput, GenerationInput, MessageRef, Panel, Permission, ReplySaved, RouteChanged, StorageScope, PromptStageInput, ServiceInput, ToolInput } from '../../../packages/plugin-sdk/index.js';
 import { supportedHostApi } from '../../../packages/plugin-sdk/package-format.mjs';
@@ -21,7 +22,8 @@ import { storyChangeCursor, watchStoryChanges } from './events';
 import { mediaRefSchema } from './image-protocol';
 import { LUMINA_PLUGIN_ID } from './lumina-profile';
 import { indexPartition, indexSlot } from './profile-extensions';
-import { attachmentRecord } from './attachment-record';
+import { attachmentRecord,previousAttachment } from './attachment-record';
+import { hostMessageHidden } from '../../compatibility/chat-message-codec';
 import { resolveContentMode } from '../../../packages/plugin-sdk/lumina-content';
 
 const smallId = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
@@ -34,12 +36,14 @@ const panelSchema = z.strictObject({
     eyebrow: text(120).optional(),
     subtitle: text(240).optional(),
     blocks: z.array(z.discriminatedUnion('type', [
+        z.strictObject({type:z.literal('collection'),layout:z.enum(['cards','grid','choices']),more:z.strictObject({id:smallId,label}).optional(),items:z.array(z.strictObject({label,image:mediaRefSchema.optional(),badge:label.optional(),accent:z.boolean().optional(),caption:text(500).optional(),field:smallId.optional(),checked:z.boolean().optional(),details:z.array(z.strictObject({label,text:text(600)})).max(20).optional(),actions:z.array(z.strictObject({id:smallId,label,values:z.record(smallId,text(1200))})).max(6).optional()})).max(128)}),
+        z.strictObject({type:z.literal('shot-list'),model:text(300),style:text(120),warnings:z.array(text(2000)).max(160),shots:z.array(z.strictObject({code:label,anchor:text(2000),status:text(500),developing:z.boolean().optional(),id:text(480).optional(),archived:text(4000).optional(),raw:text(32000).optional(),subjects:z.array(z.strictObject({id:text(480),name:text(480),image:mediaRefSchema.optional()})).max(64).optional(),references:z.array(z.strictObject({label:text(500),image:mediaRefSchema.optional()})).max(24),actions:z.array(z.strictObject({id:smallId,label,values:z.record(smallId,text(480))})).max(8)})).max(128)}),
         z.strictObject({ type: z.literal('text'), text: text(4000) }),
         z.strictObject({ type: z.literal('list'), items: z.array(text(2000)).max(24) }),
         z.strictObject({ type: z.literal('table'), columns: z.array(label).min(1).max(12), rows: z.array(z.array(text(2000)).max(12)).max(100) }),
         z.strictObject({ type: z.literal('media'), id: z.string().max(480), label, caption: text(240).optional(), meta: text(120).optional(), featured: z.boolean().optional() }),
         z.strictObject({ type: z.literal('image-prompt'), id: z.uuid(), archived: text(4000).optional(), expanded: z.boolean().optional() }),
-        z.strictObject({ type: z.literal('reference'), image: mediaRefSchema.optional(), label, caption: text(240).optional() }),
+        z.strictObject({ type: z.literal('reference'), image: mediaRefSchema.optional(), label, caption: text(240).optional(), actions: z.array(z.strictObject({ id: smallId, label, values: z.record(smallId, text(1200)) })).max(4).optional() }),
         z.strictObject({ type: z.literal('notice'), text: text(1200), tone: z.enum(['info', 'success', 'warning']).optional() }),
         z.strictObject({ type: z.literal('badges'), items: z.array(z.strictObject({ label, value: text(120).optional(), tone: z.enum(['default', 'accent', 'muted']).optional() })).min(1).max(12) }),
         z.strictObject({ type: z.literal('filmstrip'), label: label.optional(), items: z.array(z.strictObject({ id: z.string().max(480), label, caption: text(160).optional(), active: z.boolean().optional(), actionId: smallId.optional(), value: text(120).optional() })).min(1).max(16) }),
@@ -57,13 +61,14 @@ const panelSchema = z.strictObject({
         id: smallId, label,
         kind: z.enum(['primary', 'secondary', 'danger', 'ghost']).optional(),
         icon: z.enum(['sparkle', 'film', 'stage', 'trash', 'download', 'refresh', 'sliders']).optional(),
+        upload: z.literal('image').optional(),
     })).max(12).optional(),
     state: z.unknown().optional(),
     layout: z.strictObject({ html: text(180_000), css: text(90_000).optional() }).optional(),
     task: z.strictObject({ id: text(480).min(1), onFinished: smallId.optional() }).optional(),
 });
 const scopeSchema = z.enum(['device', 'route', 'reply']);
-type Invocation = { mode: Exclude<VmMode, 'verify' | 'migrate' | 'personaImage' | 'indexReferences' | 'prepareAttachment' | 'compileAttachment'>; input: CommandInput | GenerationInput | ReplySaved | RouteChanged | PromptStageInput | ServiceInput | ToolInput | JobContext | MediaAction | ReplyCheckpoint | { cursor: string }; view: StoryView; plugin: InstalledPlugin;
+type Invocation = { mode: Exclude<VmMode, 'verify' | 'migrate' | 'personaImage' | 'indexReferences' | 'mediaLabels' | 'prepareAttachment' | 'compileAttachment'>; input: CommandInput | GenerationInput | ReplySaved | RouteChanged | PromptStageInput | MemoryRecallInput | ServiceInput | ToolInput | JobContext | MediaAction | ReplyCheckpoint | { cursor: string }; view: StoryView; plugin: InstalledPlugin;
     target?: MessageRef; id: string; external?: AbortSignal; indexRefresh?: boolean };
 
 function parsePanel(value: unknown): Panel | null {
@@ -88,9 +93,10 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
     const indexCommand = mode === 'command' ? call.input as CommandInput : undefined;
     const referencePanel = !!indexCommand && indexSlot(plugin)?.commands.includes(indexCommand.id) === true;
     const phase = mode === 'command' ? `操作 · ${(call.input as CommandInput).id}` : ({ replySaved: '回复已保存', routeChanged: '路线已切换', contribute: '生成补充',
-        beforeScan: '世界书扫描前', afterScan: '世界书扫描后', storyChanged: '存档已更新', tool: '模型工具', service: '插件服务', job: '后台作业', checkpoint: '段落闭合', mediaAction: '插图操作' })[mode];
-    const timeout = mode === 'job' ? 360_000 : mode === 'command' ? vmLimits.commandWall : isPromptMode(mode) ? vmLimits.contributionWall : mode === 'tool' ? vmLimits.toolWall : mode === 'service' ? vmLimits.serviceWall : vmLimits.eventWall;
-    const task = bindPluginTask(plugin, timeout, external);
+        beforeScan: '世界书扫描前', afterScan: '世界书扫描后', memoryRecall: '缺页原文召回', storyChanged: '存档已更新', tool: '模型工具', service: '插件服务', job: '后台作业', checkpoint: '段落闭合', mediaAction: '插图操作' })[mode];
+    const nativeHandoff = mode === 'replySaved' && androidGenerationAvailable() && plugin.grants.includes('models.use') && plugin.grants.includes('jobs.run');
+    const timeout = mode === 'job' ? 360_000 : nativeHandoff ? 35_000 : mode === 'command' ? vmLimits.commandWall : isPromptMode(mode) ? vmLimits.contributionWall : mode === 'tool' ? vmLimits.toolWall : mode === 'service' ? vmLimits.serviceWall : vmLimits.eventWall;
+    const task = bindPluginTask(plugin, timeout, external, nativeHandoff);
     const start = performance.now();
     const check = () => { task.signal.throwIfAborted(); assertPluginActive(plugin); };
     const currentRoute = () => { check(); assertCurrentStory(view, liveStory()); };
@@ -122,6 +128,7 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
         const rpc = (method: string, args: unknown) => {
             const work = pending.then(async () => {
                 check();
+                if (mode === 'memoryRecall' && method !== 'story.readMessages' && method !== 'story.getMessage') throw new PluginApiError('PERMISSION_DENIED','缺页召回只能读取本轮候选原文');
                 if (call.indexRefresh && !['host.capabilities','story.referenceIndex','story.getMessage','story.visualSources','story.participants','story.readMessages','story.readText','storage.read','media.read'].includes(method)) throw new PluginApiError('PERMISSION_DENIED','索引自动刷新只能读取数据');
                 switch (method) {
                     case 'replyMedia.developing': {
@@ -141,7 +148,7 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                         throw new PluginApiError('PERMISSION_DENIED', '临时槽只用于本轮生成');
                     }
                     case 'story.visualSources': {
-                        permitted('assets.read');permitted('story.read');return (await import('./media-ref')).visualSources(resolveContentMode(lumina && plugin.settings.nsfw_mode));
+                        permitted('assets.read');permitted('story.read');const options=z.strictObject({includeCardImages:z.boolean().optional()}).nullish().parse(args);return (await import('./media-ref')).visualSources(resolveContentMode(lumina && plugin.settings.nsfw_mode),options?.includeCardImages);
                     }
                     case 'story.referenceIndex': {
                         if (!referencePanel || !view.route) throw new PluginApiError('PERMISSION_DENIED','仅限已声明的索引面板');
@@ -191,6 +198,15 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                         const { before, limit } = z.strictObject({ before: z.number().int().nonnegative().optional(), limit: z.number().int().min(1).max(16).optional() }).parse(args);
                         return storyPage(view, before, limit);
                     }
+                    case 'story.memory': {
+                        permitted('story.read');
+                        assertCurrentStory(view, liveStory(), false);
+                        if (!view.route) throw new PluginApiError('STALE_ROUTE', '当前没有可读取的路线');
+                        const { offset, limit } = z.strictObject({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(16).default(8) }).parse(args);
+                        const page = await (await import('../../store/workspace/scene-memory')).readLedgerPage(JSON.stringify([view.route.chatId, view.route.routeId]), offset, limit);
+                        check(); assertCurrentStory(view, liveStory(), false);
+                        return page;
+                    }
                     case 'story.getMessage': {
                         permitted('story.read');
                         const ref = refSchema.parse(args);
@@ -206,6 +222,13 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
                         const live = mode === 'job' ? liveStory() : undefined;
                         if (lumina && live?.route?.chatId === view.route?.chatId && live?.route?.routeId === view.route?.routeId) return live ? storyMessage(live, ref) : null;
                         return storyMessage(view, ref) ?? (live ? storyMessage(live, ref) : null);
+                    }
+                    case 'story.latestContinuation': {
+                        permitted('story.history');permitted('story.read');permitted('storage.reply');
+                        if(mode!=='command'||!plugin.manifest.replyAttachment)return null;
+                        currentRoute();for(let index=view.path.length-1;index>=0;index--){const node=view.path[index];if(hostMessageHidden(node,view.chatMetadata))continue;
+                            const continuation=previousAttachment(node,messageRef(node),plugin);if(continuation!=null)return continuation;}
+                        return null;
                     }
                     case 'story.replyAttachment': {
                         permitted('story.read');permitted('storage.reply');
@@ -285,7 +308,7 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
             return work;
         };
         const output = await callVm({ mode, code: pkg.code, input: call.input,
-            api: { hostApi: supportedHostApi(plugin.manifest), context: { story: view.ref, target, route: view.route ?? null }, settings: plugin.settings, referenceIndex:referencePanel, checkImageReference: mode === 'job' && plugin.grants.includes('jobs.run') && plugin.grants.includes('models.use') } }, task.signal, rpc);
+            api: { hostApi: supportedHostApi(plugin.manifest), context: { story: view.ref, target, route: view.route ?? null }, settings: plugin.settings, referenceIndex:referencePanel, checkImageReference: ['job','replySaved'].includes(mode) && plugin.grants.includes('jobs.run') && plugin.grants.includes('models.use') } }, task.signal, rpc);
         check();
         let result: unknown;
         if (mode === 'command') {
@@ -293,13 +316,19 @@ export async function invokeNativePlugin(call: Invocation): Promise<unknown> {
             const panel = parsePanel(output);
             if (panel?.layout) permitted('ui.surface');
             if (panel?.blocks?.some(block => block.type === 'media' || block.type === 'image-prompt')) permitted('media.manage');
+            if (panel?.actions?.some(action => action.upload === 'image')) permitted('media.manage');
             for (const block of panel?.blocks ?? []) {
+                if(block.type==='collection') for(const item of block.items) if(item.image) permitted(item.image.source==='media'?'media.manage':'assets.read');
+                if(block.type==='shot-list') for(const shot of block.shots){
+                    if(shot.id) permitted('media.manage');
+                    for(const ref of [...shot.references,...shot.subjects??[]]) if(ref.image) permitted(ref.image.source==='media'?'media.manage':'assets.read');
+                }
                 if (block.type === 'reference' && block.image) permitted(block.image.source === 'media' ? 'media.manage' : 'assets.read');
             }
             result = panel;
             if (legacy) { currentRoute(); checkTarget(); }
         } else if (mode === 'contribute') result = output === null ? null : z.strictObject({ text: text(2600) }).parse(output).text.trim() || null;
-        else if (mode === 'beforeScan' || mode === 'afterScan' || mode === 'tool' || mode === 'service') result = output;
+        else if (mode === 'beforeScan' || mode === 'afterScan' || mode === 'memoryRecall' || mode === 'tool' || mode === 'service') result = output;
         else {
             if (output !== null) throw new Error('剧情事件处理器不应返回界面');
             result = null;
@@ -404,21 +433,23 @@ export function notifyNativeReplySaved(view: StoryView, reply: MessageRef, kind:
     if (!view.ref || !node) return;
     const event: ReplySaved = { id: `reply:${contentHash(JSON.stringify([view.ref.chatId, reply])).toString(36)}`, reply, kind };
     generationState(reply.messageId)?.save(event);
-    void initializeNativePlugins().then(() => {
-        for (const plugin of activePlugins()) if (plugin.manifest.events?.includes('story.replySaved')) {
+    return initializeNativePlugins().then(() => Promise.all(activePlugins().map(async plugin => {
+        if (plugin.manifest.events?.includes('story.replySaved')) {
             const record=node.nativeAttachments?.[reply.swipeId]?.[plugin.manifest.id], spec=plugin.manifest.replyAttachment;
-            if(record && (record.owner!==plugin.fingerprint || !spec || record.version!==spec.version || plugin.settings[spec.modeSetting]!==spec.modeValue))continue;
-            if (plugin.manifest.id === LUMINA_PLUGIN_ID && node.luminaDirections?.[reply.swipeId] && plugin.settings.director_mode !== 'inline') continue;
-            void invokeNativePlugin({ mode: 'replySaved', id: `${event.id}:${kind}`, input: event, plugin, view, target: reply }).catch(() => {});
+            if(record && (record.owner!==plugin.fingerprint || !spec || record.version!==spec.version || plugin.settings[spec.modeSetting]!==spec.modeValue))return;
+            if (plugin.manifest.id === LUMINA_PLUGIN_ID && node.luminaDirections?.[reply.swipeId] && plugin.settings.director_mode !== 'inline') return;
+            await invokeNativePlugin({ mode: 'replySaved', id: `${event.id}:${kind}`, input: event, plugin, view, target: reply }).catch(() => {});
         }
-    }).catch(() => {});
+    }))).catch(() => {});
 }
+
 const acceptsNsfwCheckpoint = (plugin: InstalledPlugin) => plugin.manifest.id === LUMINA_PLUGIN_ID && resolveContentMode(plugin.settings.nsfw_mode) !== 'sfw';
 export function hasNsfwCheckpointListener() {
     return activePlugins().some(plugin => acceptsNsfwCheckpoint(plugin) && plugin.grants.includes('story.events') && plugin.manifest.events?.includes('story.replyCheckpoint'));
 }
 export function notifyCheckpoint(view: StoryView, event: ReplyCheckpoint, signal: AbortSignal, nsfwMode = false) {
     for (const plugin of activePlugins()) {
+        if (plugin.manifest.id === LUMINA_PLUGIN_ID && androidGenerationAvailable()) continue;
         if (acceptsNsfwCheckpoint(plugin) !== nsfwMode || !plugin.grants.includes('story.events') || !plugin.manifest.events?.includes('story.replyCheckpoint')) continue;
         void invokeNativePlugin({ mode: 'checkpoint', id: event.id, plugin, view, input: event, external: signal }).catch(() => {});
     }

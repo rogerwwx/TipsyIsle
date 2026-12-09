@@ -4,6 +4,7 @@ import { AssetActionMenu, AssetMoreButton } from './AssetActionMenu';
 import { ChatDeleteDialog, ChatSelectionBar, useChatSelection, type ChatDeleteTarget, type ChatListEntry, type RemoveChats } from './chat-selection';
 import { Icon } from './Icon';
 import { openStoryRoutes } from './StoryRoutes';
+import { SceneMemoryControls } from './SceneMemoryControls';
 import { reportActionError } from './workspace-ui-actions';
 
 export const storyConversationId = 'ttm-story-conversations';
@@ -46,6 +47,7 @@ export function StoryConversationManager({ mobile, anchor, entries, activeId, lo
                 {selection.selection ? <button type="button" className="ttm-btn-secondary" disabled={disabled || !visibleIds.length} onClick={() => selection.setVisible(visibleIds, !allVisible)}>
                     <Icon name="check" width={16} height={16} />{allVisible ? (needle ? '取消勾选结果' : '取消全选') : (needle ? '勾选全部结果' : '全选')}
                 </button> : <>
+                    {activeId && <SceneMemoryControls key={activeId} mobile={mobile} />}
                     <button type="button" className="ttm-btn-primary" disabled={disabled} onClick={() => void perform('新建故事会话', onNew)}><Icon name="plus" width={16} height={16} />新建</button>
                     <button type="button" className="ttm-btn-secondary" disabled={disabled || !entries.length} onClick={() => selection.start()}><Icon name="check" width={16} height={16} />多选</button>
                     {activeId && <button type="button" className="ttm-btn-ghost" disabled={disabled} onClick={event => openStoryRoutes(undefined, event.currentTarget)}><Icon name="branch" width={16} height={16} />故事路线{routes > 1 ? ` · ${routes}` : ''}</button>}

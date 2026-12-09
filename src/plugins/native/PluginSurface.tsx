@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { CommandInput, Panel, PanelActionIcon, Permission, SurfaceBlock, TaskView } from '../../../packages/plugin-sdk/index.js';
 import { saveExport } from '../../core/platform-files';
 import { Icon } from '../../shell/Icon';
+import { FilmThumbnail } from './FilmThumbnail';
 import { errorMessage } from './catalog';
 import type { ImagePromptReceipt } from './image-protocol';
 
@@ -113,11 +114,25 @@ function ImagePromptBlock({ owner, block }: { owner: string; block: Extract<Surf
     </details>;
 }
 
-export function ReferenceBlock({ owner, permissions, block }: { owner: string; permissions: Permission[]; block: Extract<SurfaceBlock, { type: 'reference' }> }) {
+export function ReferenceBlock({ owner, permissions, block, compact=false, disabled=false, onAction }: { owner: string; permissions: Permission[]; block: Extract<SurfaceBlock, { type: 'reference' }>; compact?:boolean; disabled?:boolean; onAction?:(action:{id:string;label:string;values:Record<string,string>})=>void }) {
     const [url, setUrl] = useState('');
     const [failed, setFailed] = useState(false);
+    const figureRef = useRef<HTMLElement>(null);
+    const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined');
+    const imageKey = block.image ? JSON.stringify(block.image) : '';
     useEffect(() => {
-        if (!block.image) return;
+        if (visible) return;
+        const el = figureRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') { setVisible(true); return; }
+        const observer = new IntersectionObserver(entries => {
+            if (entries.some(entry => entry.isIntersecting)) { setVisible(true); observer.disconnect(); }
+        }, { rootMargin: '240px' });
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [visible]);
+    useEffect(() => {
+        setUrl('');setFailed(false);
+        if (!block.image || !visible) return;
         const abort = new AbortController();
         let objectUrl = '';
         const image = block.image;
@@ -127,15 +142,16 @@ export function ReferenceBlock({ owner, permissions, block }: { owner: string; p
             setUrl(objectUrl);
         }).catch(() => { if (!abort.signal.aborted) setFailed(true); });
         return () => { abort.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl); };
-    }, [owner, permissions, block.image]);
-    return <figure className="ttm-native-reference">
+    }, [owner, permissions, imageKey, visible]);
+    return <figure ref={figureRef} className="ttm-native-reference">
         <span className="ttm-native-reference-thumb" aria-hidden="true">
-            {url && !failed ? <img src={url} alt="" onError={() => setFailed(true)} /> : <Icon name="user" width={19} height={19} />}
+            {url && !failed ? <img src={url} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} /> : compact ? Array.from(block.label)[0] : <Icon name="user" width={19} height={19} />}
         </span>
         <figcaption className="ttm-native-media-copy">
             <strong>{block.label}</strong>
-            <small>{failed ? '参考图不可用' : block.caption || (block.image ? '参考图' : '暂无参考图')}</small>
+            {!compact && <small>{failed ? '参考图不可用' : block.caption || (block.image ? '参考图' : '暂无参考图')}</small>}
         </figcaption>
+        {!compact && !!block.actions?.length && onAction && <div className="ttm-native-reference-actions">{block.actions.map(action => <button type="button" className="ttm-btn-secondary" key={action.id} disabled={disabled} onClick={() => onAction(action)}>{action.label}</button>)}</div>}
     </figure>;
 }
 
@@ -236,13 +252,46 @@ export function SurfaceTask({ owner, id, onFinished }: { owner: string; id: stri
     </section>;
 }
 
-export function PluginPanel({ owner, permissions, panel, disabled, onAction }: { owner: string; permissions: Permission[]; panel: Panel; disabled: boolean; onAction(action: NonNullable<CommandInput['action']>): void }) {
-    const [values, setValues] = useState<Record<string, string | boolean>>(() => Object.fromEntries((panel.fields ?? []).map(field =>
-        [field.id, field.initial ?? (field.type === 'checkbox' ? false : field.options?.[0]?.value ?? '')])));
+function ShotReferences({owner,permissions,shot}:{owner:string;permissions:Permission[];shot:Extract<SurfaceBlock,{type:'shot-list'}>['shots'][number]}){
+    const [receipt,setReceipt]=useState<ImagePromptReceipt['references']>();
+    useEffect(()=>{let active=true;setReceipt(undefined);if(shot.id)void import('./media').then(({loadImagePrompt})=>loadImagePrompt(owner,shot.id!)).then(record=>{if(active)setReceipt(record?.references);}).catch(()=>{});return ()=>{active=false;};},[owner,shot.id]);
+    const refs=receipt??shot.references;
+    return <div className="ls-refs">{refs.length?refs.map((ref,index)=><ReferenceBlock key={index} owner={owner} permissions={permissions} block={{type:'reference',...ref}}/>):<small>{receipt?'未传参考图':shot.id?'没有留存参考图明细':'尚无生成回执'}</small>}</div>;
+}
+export function PluginPanel({ owner, permissions, panel, disabled, onAction }: { owner: string; permissions: Permission[]; panel: Panel; disabled: boolean; onAction(action: NonNullable<CommandInput['action']>): void | Promise<boolean | void> }) {
+    const [details,setDetails]=useState<Record<string,boolean>>({});
+    const [limits,setLimits]=useState<Record<number,number>>({});
+    const [uploading,setUploading]=useState(false);
+    const [uploadError,setUploadError]=useState('');
+    const requestedPage=useRef(new Set<number>());
+    const [values, setValues] = useState<Record<string, string | boolean>>(() => Object.fromEntries([...(panel.fields ?? []).map(field =>
+        [field.id, field.initial ?? (field.type === 'checkbox' ? false : field.options?.[0]?.value ?? '')]), ...(panel.blocks??[]).flatMap(block=>block.type==='collection'?block.items.flatMap(item=>item.field?[[item.field,!!item.checked]]:[]):[])]));
     const update = (id: string, value: string | boolean) => setValues(current => ({ ...current, [id]: value }));
     const darkroom = panel.theme === 'darkroom';
+    const busy = disabled || uploading;
 
     const blocks = panel.blocks?.map((block, index) => {
+        if(block.type==='collection') {
+            const limit=limits[index]??16, more=()=>setLimits(current=>({...current,[index]:(current[index]??16)+16}));
+            const nextPage=()=>{if(!busy && block.more)onAction({id:block.more.id,values:{},state:panel.state});};
+            return <section key={index} className={`np-collection np-${block.layout}`} onScroll={event=>{const el=event.currentTarget;if(el.scrollTop+el.clientHeight<el.scrollHeight-60)return;if(limit<block.items.length)more();else if(!busy && block.more && !requestedPage.current.has(index)){requestedPage.current.add(index);nextPage();}}}>{block.items.slice(0,limit).map((item,row)=>{
+                const heading=<ReferenceBlock owner={owner} permissions={permissions} compact block={{type:'reference',label:item.label,image:item.image}}/>;
+                if(item.field)return <label key={item.field} className="np-choice"><input type="checkbox" disabled={busy} checked={values[item.field]===true} onChange={event=>update(item.field!,event.target.checked)}/>{heading}</label>;
+                const button=(action:NonNullable<typeof item.actions>[number])=><button type="button" key={action.id} disabled={busy} onClick={()=>onAction({...action,state:panel.state})}>{action.label}</button>;
+                if(block.layout==='grid' && item.actions?.length===1 && !item.badge){const [action]=item.actions;return <button className="np-image-pick" type="button" key={row} title={action.label} disabled={busy} onClick={()=>onAction({...action,state:panel.state})}>{heading}</button>;}
+                return <article key={row}><header>{heading}{item.badge && <small data-accent={item.accent}>{item.badge}</small>}</header>{item.caption && <p>{item.caption}</p>}{!!item.details?.length && <dl>{item.details.map(detail=><div key={detail.label}><dt>{detail.label}</dt><dd>{detail.text}</dd></div>)}</dl>}{!!item.actions?.length && <footer>{item.actions.map(button)}</footer>}</article>;
+            })}{limit<block.items.length?<button type="button" onClick={more}>显示更多</button>:block.more && <button type="button" disabled={busy} onClick={nextPage}>{block.more.label}</button>}</section>;
+        }
+        if(block.type==='shot-list')return <section className="ls-shot-list" key={index}>
+            <header className="ls-parameters ls-model"><span title={block.model}>{block.model}</span><small title={block.style}>{block.style}</small><b>{block.shots.filter(shot=>shot.id).length} / {block.shots.length} DEVELOPED</b>{block.shots.some(shot=>shot.developing) && <i className="ls-rec">REC ●</i>}</header>
+            {!!block.warnings.length && <details className="ls-notes"><summary>ⓘ {block.warnings.length} 条导演说明</summary><ul>{block.warnings.map((note,index)=><li key={index}>{note}</li>)}</ul></details>}
+            {!block.shots.length && <p>本轮没有分镜。</p>}
+            {block.shots.map((shot,index)=><article className="ls-shot" key={index}><div className="ls-shot-head"><div className="ls-preview" data-developing={shot.developing}><FilmThumbnail owner={owner} id={shot.id} label={shot.anchor}/><code>{shot.code}</code></div><div><small className="ls-pill">{shot.status}</small><p className="ls-excerpt">{shot.anchor}</p></div></div>
+                {shot.subjects?.length?<div className="ls-refs" aria-label="出镜角色">{shot.subjects.map(subject=><ReferenceBlock key={subject.id} owner={owner} permissions={permissions} block={{type:'reference',label:subject.name,image:subject.image}}/>)}</div>:<ShotReferences owner={owner} permissions={permissions} shot={shot}/>}
+                <footer>{shot.actions.slice(0,3).map(action=><button type="button" key={action.id} title={action.label} aria-label={action.label} disabled={disabled} onClick={()=>onAction({...action,state:panel.state})}>{action.label.replace(/（付费）$/,'')}{action.label.endsWith('（付费）') && <sup>付费</sup>}</button>)}<button type="button" className="ls-details-toggle" aria-expanded={!!details[`${block.model}:${index}`]} onClick={()=>setDetails(old=>({...old,[`${block.model}:${index}`]:!old[`${block.model}:${index}`]}))}>详情 <Icon name="chevron" width={12} height={12}/></button></footer>
+                {details[`${block.model}:${index}`] && <div className="ls-details">{shot.actions.slice(3).map(action=><button key={action.id} disabled={disabled} onClick={()=>onAction({...action,state:panel.state})}>{action.label}</button>)}{shot.subjects?.length? <ShotReferences owner={owner} permissions={permissions} shot={shot}/>:null}{shot.id && <ImagePromptBlock owner={owner} block={{type:'image-prompt',id:shot.id,archived:shot.archived}}/>}<details><summary>原始分镜 JSON</summary><pre>{shot.raw || '此镜头未留存原始分镜。'}</pre></details></div>}
+            </article>)}
+        </section>;
         if (block.type === 'text') return <p key={index} className="ttm-native-copy">{block.text}</p>;
         if (block.type === 'list') return <ul key={index}>{block.items.map((item, i) => <li key={i}>{item}</li>)}</ul>;
         if (block.type === 'notice') return <div key={index} className={`ttm-native-notice is-${block.tone ?? 'info'}`} role="status">{block.text}</div>;
@@ -260,7 +309,7 @@ export function PluginPanel({ owner, permissions, panel, disabled, onAction }: {
         }
         if (block.type === 'media') return <MediaBlock key={`${index}:${block.id}`} owner={owner} block={block} darkroom={darkroom} />;
         if (block.type === 'image-prompt') return <ImagePromptBlock key={`prompt:${owner}:${block.id}`} owner={owner} block={block} />;
-        if (block.type === 'reference') return <ReferenceBlock key={index} owner={owner} permissions={permissions} block={block} />;
+        if (block.type === 'reference') return <ReferenceBlock key={index} owner={owner} permissions={permissions} block={block} disabled={busy} onAction={action => onAction({ ...action, state: panel.state })} />;
         return <div className="ttm-native-table" key={index} tabIndex={0}>
             <table><thead><tr>{block.columns.map((label, i) => <th key={i} scope="col">{label}</th>)}</tr></thead>
                 <tbody>{block.rows.map((row, i) => <tr key={i}>{block.columns.map((_, j) => <td key={j}>{row[j]}</td>)}</tr>)}</tbody></table>
@@ -285,7 +334,8 @@ export function PluginPanel({ owner, permissions, panel, disabled, onAction }: {
         <form onSubmit={event => {
             event.preventDefault();
             const action = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
-            if (action && !disabled) onAction({ id: action.value, values, state: panel.state });
+            if (!action || busy) return;
+            void onAction({ id: action.value, values, state: panel.state });
         }}>
             {panel.fields?.map(field => {
                 if (field.type === 'select' && (field.variant === 'aspect' || field.variant === 'chips') && field.options?.length) {
@@ -297,7 +347,7 @@ export function PluginPanel({ owner, permissions, panel, disabled, onAction }: {
                                 const selected = option.value === current;
                                 const frameBox = field.variant === 'aspect' ? aspectPreviewStyle(option.value) : null;
                                 const { primary, secondary } = field.variant === 'aspect' ? splitOptionLabel(option.label) : { primary: option.label };
-                                return <button type="button" role="radio" aria-checked={selected} key={option.value} disabled={disabled}
+                                return <button type="button" role="radio" aria-checked={selected} key={option.value} disabled={busy}
                                     className={`ttm-native-choice-card${selected ? ' is-selected' : ''}`}
                                     onClick={() => update(field.id, option.value)}>
                                     {frameBox && <span className="ttm-native-aspect-box" aria-hidden="true"><i style={{ width: frameBox.width, height: frameBox.height }} /></span>}
@@ -313,19 +363,41 @@ export function PluginPanel({ owner, permissions, panel, disabled, onAction }: {
                 }
                 return <label className={`ttm-native-field${field.type === 'checkbox' ? ' is-check' : ''}`} key={field.id}>
                     <span className="ttm-native-field-label">{field.label}</span>
-                    {field.type === 'checkbox' ? <input type="checkbox" required={field.required} checked={values[field.id] === true} disabled={disabled} onChange={event => update(field.id, event.currentTarget.checked)} />
-                        : field.type === 'select' ? <select className="ttm-select-input" required={field.required} value={String(values[field.id])} disabled={disabled} onChange={event => update(field.id, event.currentTarget.value)}>{field.options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
-                        : field.type === 'textarea' ? <textarea className="ttm-native-input" rows={4} maxLength={4000} required={field.required} placeholder={field.placeholder} value={String(values[field.id])} disabled={disabled} onChange={event => update(field.id, event.currentTarget.value)} />
-                        : <input className="ttm-native-input" maxLength={4000} required={field.required} placeholder={field.placeholder} value={String(values[field.id])} disabled={disabled} onChange={event => update(field.id, event.currentTarget.value)} />}
+                    {field.type === 'checkbox' ? <input type="checkbox" required={field.required} checked={values[field.id] === true} disabled={busy} onChange={event => update(field.id, event.currentTarget.checked)} />
+                        : field.type === 'select' ? <select className="ttm-select-input" required={field.required} value={String(values[field.id])} disabled={busy} onChange={event => update(field.id, event.currentTarget.value)}>{field.options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
+                        : field.type === 'textarea' ? <textarea className="ttm-native-input" rows={4} maxLength={4000} required={field.required} placeholder={field.placeholder} value={String(values[field.id])} disabled={busy} onChange={event => update(field.id, event.currentTarget.value)} />
+                        : <input className="ttm-native-input" maxLength={4000} required={field.required} placeholder={field.placeholder} value={String(values[field.id])} disabled={busy} onChange={event => update(field.id, event.currentTarget.value)} />}
                     {field.hint && <small className="ttm-native-field-hint">{field.hint}</small>}
                 </label>;
             })}
+            {uploadError && <p role="alert" className="ttm-native-error">{uploadError}</p>}
             {!!panel.actions?.length && <div className="ttm-native-actions">{panel.actions.map(action => {
                 const cls = action.kind === 'primary' ? 'ttm-btn-primary'
                     : action.kind === 'danger' ? 'ttm-btn-secondary ttm-native-btn-danger'
                     : action.kind === 'ghost' ? 'ttm-btn-ghost'
                     : 'ttm-btn-secondary';
-                return <button type="submit" key={action.id} value={action.id} disabled={disabled} className={cls}>
+                if (action.upload === 'image') {
+                    return <span key={action.id} style={{ display: 'inline-flex' }}>
+                        <button type="button" disabled={busy} className={cls} onClick={event => (event.currentTarget.nextElementSibling as HTMLInputElement | null)?.click()}>
+                            {action.icon && <PanelSvgIcon name={action.icon} size={15} />}
+                            <span>{uploading ? '正在导入…' : action.label}</span>
+                        </button>
+                        <input type="file" hidden accept="image/png,image/jpeg,image/webp" disabled={busy} onChange={event => {
+                            const file = event.currentTarget.files?.[0];
+                            event.currentTarget.value = '';
+                            if (!file || busy) return;
+                            setUploading(true); setUploadError('');
+                            void (async () => {
+                                const { mediaRpc, saveMedia, validateImageFile } = await import('./media');
+                                const mime = await validateImageFile(file);
+                                const media = await saveMedia(owner, file.name || '参考图', file.slice(0, file.size, mime));
+                                const ok = await onAction({ id: action.id, values: { ...values, mediaId: media.id, fileName: (file.name || '本地图片').slice(0, 120) }, state: panel.state });
+                                if (ok === false) await mediaRpc(owner, 'remove', media.id, new AbortController().signal).catch(() => {});
+                            })().catch(error => setUploadError(errorMessage(error))).finally(() => setUploading(false));
+                        }} />
+                    </span>;
+                }
+                return <button type="submit" key={action.id} value={action.id} disabled={busy} className={cls}>
                     {action.icon && <PanelSvgIcon name={action.icon} size={15} />}
                     <span>{action.label}</span>
                 </button>;

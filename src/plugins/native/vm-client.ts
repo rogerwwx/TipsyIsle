@@ -12,7 +12,7 @@ interface Task {
     slot?: Slot;
 }
 type Lane = 'main' | 'migration' | 'service' | 'prompt' | 'job' | 'profile' | 'tdbHook';
-const laneFor = (job: VmJob): Lane => job.mode === 'tdbHook' ? 'tdbHook' : job.mode === 'indexReferences' || job.mode === 'personaImage' ? 'profile' : job.mode === 'job' ? 'job' : job.mode === 'migrate' ? 'migration' : job.mode === 'service' ? 'service' : isPromptMode(job.mode) || job.mode === 'tool' ? 'prompt' : 'main';
+const laneFor = (job: VmJob): Lane => job.mode === 'tdbHook' ? 'tdbHook' : job.mode === 'indexReferences' || job.mode === 'personaImage' || job.mode === 'mediaLabels' ? 'profile' : job.mode === 'job' ? 'job' : job.mode === 'migrate' ? 'migration' : job.mode === 'service' ? 'service' : isPromptMode(job.mode) || job.mode === 'tool' ? 'prompt' : 'main';
 interface Slot { worker: Worker; lane: Lane; task?: Task; idle?: ReturnType<typeof setTimeout> }
 const slots = new Set<Slot>();
 const waiting: Task[] = [];

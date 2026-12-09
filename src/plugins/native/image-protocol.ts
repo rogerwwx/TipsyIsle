@@ -58,6 +58,8 @@ export function safeAvoidClause(negativePrompt?: string): string {
 const NOVEL_AI_V5_MEDIUM = 'nai-diffusion-5-full-medium';
 const NOVEL_AI_V5_MODELS = new Set(['nai-diffusion-5-full', 'nai-diffusion-5-curated', NOVEL_AI_V5_MEDIUM]);
 const NOVEL_AI_V5_HEAVY_NEGATIVE = 'lowres, artistic error, film grain, scan artifacts, worst quality, bad quality, jpeg artifacts, very displeasing, chromatic aberration, dithering, halftone, screentone, multiple views, logo, too many watermarks, negative space, blank page';
+const NOVEL_AI_V5_QUALITY = ['very aesthetic', 'masterpiece', 'no text'];
+const NOVEL_AI_V5_NEGATIVE = NOVEL_AI_V5_HEAVY_NEGATIVE.replace(', negative space, blank page', ', flat color, simple background');
 
 export function isNovelAiV5(model: string): boolean {
     return NOVEL_AI_V5_MODELS.has(model.toLowerCase());
@@ -67,13 +69,33 @@ export function isNovelAiV5Medium(model: string): boolean {
     return model.toLowerCase() === NOVEL_AI_V5_MEDIUM;
 }
 
-export function novelRequest(model: string, data: ImageModelRequest, refs: { role: string; data: string; weight: number }[], seed: number) {
+export function usesNovelAiV5PreciseStyle(model: string): boolean {
+    return isNovelAiV5(model) && !isNovelAiV5Medium(model);
+}
+
+function novelV5Prompt(prompt: string) {
+    const quality = NOVEL_AI_V5_QUALITY.join(', ');
+    const body = prompt.split(/,(\s*)/).reduce((parts, term, index, input) => {
+        if (index % 2 === 0 && !NOVEL_AI_V5_QUALITY.includes(term.trim().toLowerCase())) parts.push(parts.length ? `,${input[index - 1]}${term}` : term);
+        return parts;
+    }, [] as string[]).join('').trim();
+    return [body, quality].filter(Boolean).join(', ');
+}
+
+export function novelRequest(model: string, data: ImageModelRequest, refs: { role: string; data: string; weight?: number }[], seed: number) {
     const v5 = isNovelAiV5(model);
     const medium = isNovelAiV5Medium(model);
+    const preciseStyle = usesNovelAiV5PreciseStyle(model);
     const character = refs.filter(item => item.role === 'character');
+    const precise = preciseStyle ? refs.filter(item => item.role === 'character' || item.role === 'style') : character;
+    const inheritStyle = preciseStyle && !precise.some(item => item.role === 'style');
+    const styleAnchor = inheritStyle ? precise[0] : undefined;
     const style = v5 ? [] : refs.filter(item => item.role !== 'character');
     const structured = v5 || /nai-diffusion-4/i.test(model);
-    const negative = medium ? NOVEL_AI_V5_HEAVY_NEGATIVE : data.negativePrompt ?? '';
+    const prompt = preciseStyle ? novelV5Prompt(data.prompt) : data.prompt;
+    const negative = medium ? NOVEL_AI_V5_HEAVY_NEGATIVE : preciseStyle
+        ? [...new Set([NOVEL_AI_V5_NEGATIVE, data.negativePrompt ?? ''].join(', ').split(',').map(term => term.trim()).filter(Boolean))].join(', ')
+        : data.negativePrompt ?? '';
     const useCoords = !!data.actors?.length;
     const captions = (negative: boolean) => (data.actors ?? []).map(actor => ({
         char_caption: negative ? (medium ? '' : actor.negativePrompt ?? '') : actor.prompt,
@@ -83,13 +105,13 @@ export function novelRequest(model: string, data: ImageModelRequest, refs: { rol
     return {
         model,
         action: 'generate',
-        input: structured ? data.prompt : composition(data),
+        input: structured ? prompt : composition(data),
         parameters: {
             params_version: v5 ? 4 : 3,
             ...novelDimensions(data),
             seed,
-            steps: medium ? 14 : v5 ? 23 : 28,
-            scale: v5 ? 7 : 5,
+            steps: medium ? 14 : model.toLowerCase() === 'nai-diffusion-5-curated' ? 23 : 28,
+            scale: preciseStyle ? 5.5 : medium ? 7 : 5,
             sampler: 'k_euler_ancestral',
             noise_schedule: 'karras',
             n_samples: 1,
@@ -97,19 +119,19 @@ export function novelRequest(model: string, data: ImageModelRequest, refs: { rol
             ...(v5 && { cfg_rescale: 0, ucPreset: 3, deliberate_euler_ancestral_bug: false, prefer_brownian: true }),
             ...(structured && {
                 use_coords: useCoords,
-                v4_prompt: { caption: { base_caption: data.prompt, char_captions: captions(false) }, use_coords: useCoords, use_order: true },
+                v4_prompt: { caption: { base_caption: prompt, char_captions: captions(false) }, use_coords: useCoords, use_order: true },
                 v4_negative_prompt: { caption: { base_caption: negative, char_captions: captions(true) }, ...(v5 && { legacy_uc: false }) },
             }),
-            ...(character.length && {
-                director_reference_images: character.map(item => item.data),
-                director_reference_strength_values: character.map(item => item.weight),
-                director_reference_secondary_strength_values: character.map(() => v5 ? 0 : 0.2),
-                director_reference_information_extracted: character.map(() => 1),
-                director_reference_descriptions: character.map(() => ({ caption: { base_caption: 'character', char_captions: [] }, legacy_uc: false })),
+            ...(precise.length && {
+                director_reference_images: precise.map(item => item.data),
+                director_reference_strength_values: precise.map(item => item.weight ?? (preciseStyle ? 0.9 : 0.8)),
+                director_reference_secondary_strength_values: precise.map(() => v5 ? 0 : 0.2),
+                director_reference_information_extracted: precise.map(() => 1),
+                director_reference_descriptions: precise.map(item => ({ caption: { base_caption: item === styleAnchor ? 'character&style' : item.role, char_captions: [] }, legacy_uc: false })),
             }),
             ...(style.length && {
                 reference_image_multiple: style.map(item => item.data),
-                reference_strength_multiple: style.map(item => item.weight),
+                reference_strength_multiple: style.map(item => item.weight ?? 0.8),
                 reference_information_extracted_multiple: style.map(() => 1),
             }),
         },
@@ -147,10 +169,64 @@ export function workflow(text:string) {
     for(const [key,node] of Object.entries(graph)) {
         if(/^(KSampler|SamplerCustom)/.test(node.class_type)) {
             const seed='noise_seed' in node.inputs?'noise_seed':'seed'; if(seed in node.inputs)slots.seed=[key,seed];else {const noise=walk(node.inputs.noise,other=> 'noise_seed' in other.inputs?'noise_seed':undefined);if(noise)slots.seed=noise;}
-            for(const [edge,slot] of [['positive','prompt'],['negative','negativePrompt']]) {const found=walk(node.inputs[edge],other=>/^CLIPTextEncode/.test(other.class_type)?'text':undefined);if(found)slots[slot]=found;}
+            for(const [edge,slot] of [['positive','prompt'],['negative','negativePrompt']] as const) {
+                const found=walk(node.inputs[edge],other=>/^CLIPTextEncode/.test(other.class_type)?'text':/^(?:Krea2EditGroundedEncode|TextEncodeQwenImageEdit)/.test(other.class_type)?'prompt':undefined);
+                if(found && !(slot==='negativePrompt' && slots.prompt && found[0]===slots.prompt[0] && found[1]===slots.prompt[1])) slots[slot]=found;
+            }
         }
         if(/^Empty(?:SD3)?LatentImage$/.test(node.class_type)){slots.width=[key,'width'];slots.height=[key,'height'];}
         if(node.class_type==='LoadImage'){const consumer=Object.values(graph).find(other=>Object.values(other.inputs).some(edge=>Array.isArray(edge)&&edge[0]===key));slots[/style|风格/i.test(`${node._meta?.title} ${consumer?.class_type}`)?'styleRef':'charRef']=[key,'image'];}
     }
     return {graph,slots};
+}
+
+/** Bypasses Krea2 Identity Edit patches/LoRAs and grounded image encoding when no character reference image is supplied. */
+export function adaptComfyGraphWithoutCharRef(graph: Graph, slots: Slots) {
+    if (!Object.values(graph).some(node => node.class_type === 'Krea2EditModelPatch' || node.class_type === 'Krea2EditGroundedEncode')) return;
+    const isKrea2EditLora = (node?: Graph[string]) =>
+        !!node && /^LoraLoader/.test(node.class_type) && typeof node.inputs.lora_name === 'string' && /krea2_(?:identity|general)_edit/i.test(node.inputs.lora_name);
+
+    for (const [id, node] of Object.entries(graph)) {
+        if (node.class_type !== 'Krea2EditGroundedEncode') continue;
+        graph[id] = {
+            class_type: 'CLIPTextEncode',
+            inputs: { clip: node.inputs.clip, text: typeof node.inputs.prompt === 'string' ? node.inputs.prompt : '' },
+            ...(node._meta && { _meta: node._meta }),
+        };
+        if (slots.prompt?.[0] === id) slots.prompt = [id, 'text'];
+    }
+
+    for (const [patchId, patchNode] of Object.entries(graph)) {
+        if (patchNode.class_type !== 'Krea2EditModelPatch') continue;
+        let upstream = patchNode.inputs.model;
+        while (Array.isArray(upstream)) {
+            const candidate = graph[String(upstream[0])];
+            if (!isKrea2EditLora(candidate) || candidate.inputs.model === undefined) break;
+            upstream = candidate.inputs.model;
+        }
+        for (const node of Object.values(graph)) {
+            for (const [input, edge] of Object.entries(node.inputs)) {
+                if (Array.isArray(edge) && String(edge[0]) === patchId) node.inputs[input] = upstream;
+            }
+        }
+        delete graph[patchId];
+    }
+
+    for (let changed = true; changed;) {
+        changed = false;
+        const referenced = new Set<string>();
+        for (const node of Object.values(graph)) {
+            for (const edge of Object.values(node.inputs)) {
+                if (Array.isArray(edge)) referenced.add(String(edge[0]));
+            }
+        }
+        for (const [id, node] of Object.entries(graph)) {
+            if (referenced.has(id)) continue;
+            if (node.class_type === 'LoadImage' || node.class_type === 'VAEEncode' || isKrea2EditLora(node)) {
+                delete graph[id];
+                if (slots.charRef?.[0] === id) delete slots.charRef;
+                changed = true;
+            }
+        }
+    }
 }

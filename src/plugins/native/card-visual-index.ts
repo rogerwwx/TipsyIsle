@@ -962,6 +962,7 @@ export function buildCardVisualIndex(
 
     // Bind candidates to entities
     for (const c of allCandidates) {
+        if(c.url && assetsById.size<256)registerCardAsset(c);
         if (c.boundTo) {
             const ent = resolveEntityByNameOrHint(entities, c.boundTo);
             if (ent) {
@@ -1039,7 +1040,7 @@ export function buildCardVisualIndex(
             if (seenRefs.has(rk)) continue;
             seenRefs.add(rk);
             deduped.push(item);
-            if (deduped.length >= 8) break;
+            if (deduped.length >= 32) break;
         }
 
         characters.push({

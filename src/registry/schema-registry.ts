@@ -4,6 +4,7 @@ import { registerSnapshotSource, persistRegisteredSnapshots } from '../store/per
 import type { SchemaFieldDescriptor } from '../types';
 import { mvuFields } from './mvu-fields';
 import { vectorFields } from './vector-fields';
+import { defaultConnectionLimit } from '../pipeline/context-budget';
 import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS, DEFAULT_WORLDINFO_BUDGET_PERCENT } from '../core/generation-defaults';
 
 export interface SchemaRegistryState {
@@ -18,6 +19,17 @@ const BUILTIN_SAMPLER_AND_UI_SCHEMAS: SchemaFieldDescriptor[] = [
         description: '从最新楼层向前计数；0 为自动（默认 5 楼）。超出深度的旧楼层不预展开变量与重型互动界面，滚出视口后自动释放内存。' },
     ...mvuFields,
     ...vectorFields,
+    { id:'api.max_output_tokens', title:'连接输出上限（归档用）', type:'number', defaultValue:0, group:'模型与连接 (Connection)', mobileWeight:'advanced', validation:{min:0,step:1}, description:'填写渠道实际支持的单次最大输出。0 表示未指定；归档默认最多预留 16,384 Token，不改变剧情回复长度。' },
+    { id: 'api.context_window', title: '连接实际窗口（Token）', type: 'number', defaultValue: defaultConnectionLimit, group: '模型与连接 (Connection)', mobileWeight: 'essential', validation: { min: 1, step: 1 }, description: '未填写时按 200,000 Token；实际取此值与预设上限的较小值。小窗口中转站请填写真实容量（含回复）。' },
+    { id: 'memory.auto', title: '自动归档已结束的场景', type: 'boolean', defaultValue: false, group: '场景归档', mobileWeight: 'essential', description: '回复保存后，达到高水位才使用摘要连接。原始楼层不会删除。' },
+    { id: 'memory.profile', title: '摘要连接', type: 'string', defaultValue: '', group: '场景归档', mobileWeight: 'essential' },
+    { id: 'memory.compact_history_markup', title: '精简旧楼展示代码', type: 'boolean', defaultValue: true, group: '场景归档', mobileWeight: 'essential', description: '续写保留最近两楼的格式示例，更早楼层去除样式、脚本和图形标记。不会修改存档；依赖旧楼完整 HTML 的角色卡可关闭。' },
+    { id:'memory.hide_history_drafts', title:'隐藏旧楼思考与草稿块', type:'boolean', defaultValue:true, group:'场景归档', description:'仅移除闭合的 draft、thinking、think、thought。' },
+    { id:'memory.hide_history_patches', title:'隐藏旧楼变量补丁块', type:'boolean', defaultValue:true, group:'场景归档', description:'仅移除闭合的 update、UpdateVariable、json_patch。卡片依赖历史状态变化时可关闭。' },
+    { id:'memory.history_hidden_tags', title:'自定义隐藏旧楼标签名', type:'string', defaultValue:'', group:'场景归档', placeholder:'cot, scratchpad', description:'逗号分隔，只匹配完整标签名，不支持通配符或正则。留空不额外隐藏。' },
+    { id: 'memory.vector_recall', title: '使用已配置的嵌入连接辅助找回原文', type: 'boolean', defaultValue: true, group: '场景归档', mobileWeight: 'advanced', description: '会向嵌入服务发送本轮线索与少量候选原文，可能产生费用。关闭、未配置或连接失败时仍可在本地检索。' },
+    { id: 'memory.high', title: '开始归档的高水位（%）', type: 'number', defaultValue: 75, group: '场景归档', mobileWeight: 'advanced', validation: { min: 2, max: 99, step: 1 } },
+    { id: 'memory.low', title: '停止归档的低水位（%）', type: 'number', defaultValue: 45, group: '场景归档', mobileWeight: 'advanced', validation: { min: 1, max: 98, step: 1 } },
     { id: 'sampler.tokenizer', type: 'select', defaultValue: 'auto', group: '核心采样 (Core Sampling)', title: 'Token 分词器', mobileWeight: 'advanced',
         description: '自动匹配已知 GPT 模型的词表；其他模型使用 cl100k 估算。计数不含厂商隐藏消息包装及图片成本。',
         options: ['auto', 'cl100k_base', 'o200k_base', 'estimate'].map(value => ({ value, label: value })) },
@@ -329,7 +341,7 @@ export function setSchemaValues(values: Record<string, unknown>, persist = true)
         const descriptor = draft.fields[id];
         let coerced = value;
         if (descriptor?.type === 'number') {
-            const num = Number(value);
+            const num = id === 'api.context_window' && (value == null || String(value).trim() === '') ? defaultConnectionLimit : Number(value);
             if (Number.isFinite(num)) {
                 const min = descriptor.validation?.min;
                 const max = descriptor.validation?.max;

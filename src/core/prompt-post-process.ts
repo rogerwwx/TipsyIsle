@@ -111,6 +111,7 @@ function mergePass(
         const previous = merged.at(-1);
         const canMerge = !!previous && previous.role === message.role && (Boolean(message.content) || Boolean(message.images?.length));
         if (canMerge) {
+            if (previous.sourceId !== message.sourceId || message.budgetProtected) previous.budgetProtected = true;
             if (message.content) {
                 previous.content = previous.content ? `${previous.content}\n\n${message.content}` : message.content;
             }

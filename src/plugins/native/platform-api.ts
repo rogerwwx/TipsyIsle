@@ -3,6 +3,7 @@ import type { AssetRef, HostCapabilities, Json, Permission, ServiceInfo, Service
 import { hostApi, supportedHostApi } from '../../../packages/plugin-sdk/package-format.mjs';
 import { detectRuntimeFlavor } from '../../core/platform-bridge';
 import { nativeTriviumDatabase, nativeTriviumIndex } from '../../core/native-runtime';
+import { androidGenerationAvailable } from '../../core/android-generation';
 import { satisfies } from 'semver';
 import { activePlugins, assertPluginActive, type InstalledPlugin } from './catalog';
 import { assetGrant } from './asset-data';
@@ -22,10 +23,10 @@ const capabilities = async (plugin: InstalledPlugin): Promise<HostCapabilities> 
     const hasIndex = typeof Worker !== 'undefined' && typeof indexedDB !== 'undefined';
     return { api: hostApi, platform: runtime === 'tauri-native' ? /Android/i.test(navigator.userAgent) ? 'android' : 'desktop' : 'web',
         transport: runtime === 'local-gateway' ? 'gateway' : runtime === 'tauri-native' ? 'native' : 'browser', permissions: [...plugin.grants],
-        features: ['story.routes', 'story.journal', 'story.transactions', 'assets.transactions', 'generation.stages', 'generation.tools.openai',
+        features: ['story.routes', 'story.journal', 'story.memory', 'story.memoryRecall', 'story.transactions', 'assets.transactions', 'generation.stages', 'generation.tools.openai',
             'models.chat.openai', 'models.embedding.openai', 'services.v1', 'ui.isolatedLayout','story.replyCheckpoint','jobs.background','tasks.await','ui.replyMedia.v2','ui.imagePrompt','ui.stage','ui.export', ...(hasIndex ? ['index.text', 'index.vector', 'media.blobs', 'models.image.openai','models.image.moss','models.image.gemini','models.image.novelai','models.image.comfy','models.image.webui','models.image.references','models.image.actors','models.image.workflowSlots', 'models.speech.openai'] : []),
             ...(supportedHostApi(plugin.manifest) === '1.2.0' ? ['ui.replyMedia.group.v1', ...(hasIndex ? ['media.imagePrompt.v1', 'models.image.checkReference.v1','ui.personaImage.v1','story.referenceIndex.v1','generation.replyAttachment.v1'] : [])] : []),
-            ...(nativeTriviumDatabase ? ['tdb.embedded', 'tdb.tql'] : []),
+            'ui.shotList.v1','ui.mediaLabels.v1', ...(androidGenerationAvailable() ? ['media.background.v1'] : []), ...(nativeTriviumDatabase ? ['tdb.embedded', 'tdb.tql'] : []),
             ...(nativeTriviumIndex ? ['index.triviumdb-bm25'] : []),
             ...(runtime === 'local-gateway' ? ['models.chat.providerAdapter'] : []), runtime === 'tauri-native' ? 'network.native' : 'network.cors'],
     };
@@ -94,9 +95,9 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
     }
     if (group === 'models') {
         requireWrites(); permit('models.use');
-        if (action === 'connections') return (await (await import('./connections')).connectionChoices()).filter(item => allowed.connections.includes(item.id));
+        if (action === 'connections') return (await (await import('./connections')).connectionChoices(true,plugin.manifest.id)).filter(item => allowed.connections.includes(item.id));
         if (action === 'checkImageReference') {
-            if (mode !== 'job') throw new PluginApiError('PERMISSION_DENIED', '检查参考图需要后台作业');
+            if (!['job','replySaved'].includes(mode)) throw new PluginApiError('PERMISSION_DENIED', '检查参考图需要后台作业');
             permit('jobs.run');
             const ref = (await import('./image-protocol')).mediaRefSchema.parse(args);
             permit(ref.source === 'media' ? 'media.manage' : 'assets.read');
@@ -117,6 +118,12 @@ export async function callPlatform(method: string, args: unknown, access: CallAc
             }
             return id;
         }
+    }
+    if (group === 'backgroundMedia') {
+        requireWrites();
+        for (const permission of ['models.use','jobs.run','story.history','storage.reply','media.manage','ui.surface'] as const) permit(permission);
+        if (!androidGenerationAvailable() || supportedHostApi(plugin.manifest) !== '1.2.0') throw new PluginApiError('UNAVAILABLE','此宿主不支持原生媒体队列');
+        return (await import('./background-media')).backgroundMediaRpc(plugin, pkg, action, args, signal, check);
     }
     if (group === 'tasks') {
         requireWrites();

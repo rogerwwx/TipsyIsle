@@ -1,4 +1,10 @@
 import { scanLorebooks } from './lorebook-scanner';
+import { contextMargin, defaultConnectionLimit, guardCounter, guardMessages, messageCost } from './context-budget';
+import { arcMessage, type SceneArc } from './scene-arcs';
+import { volumeMessage, type VolumeSummary } from './volume-summary';
+import { ledgerMessages, type TemporalFact } from './temporal-ledger';
+import { historyPolicy, workingHistoryText, type HistoryPolicy } from './narrative-text';
+export { historyPolicy, workingHistoryText } from './narrative-text';
 import { prepareTokenCounter, type TokenizerSelection } from './token-counter';
 export { estimateTokenCount } from './token-counter';
 import { applyRegexScripts, evaluateMacros, orderedRegexScripts } from './macro-regex-engine';
@@ -12,7 +18,7 @@ import { formatTemplateMarkdown } from './template-formatting';
 import { defaultWorldinfoSettings, type WorldinfoSettings } from './worldinfo-settings';
 import { formatPresetMessages } from '../core/generation-settings';
 import { postProcessPromptMessages, resolvePromptPostProcessing, type PromptPostProcessingMode } from '../core/prompt-post-process';
-import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
+import { DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
 import type { PromptInjection, HelperGenerationConfig, InterceptedHistoryMessage } from '../compatibility/contracts';
 import { promptLiterals, type NativePromptInput, type NativeScanHook } from './native-prompt-input';
 import type {
@@ -27,6 +33,9 @@ import type {
 } from '../types';
 
 export interface AssemblePromptInput {
+    historyPolicy?: HistoryPolicy;
+    recallVersion?: string;
+    sceneMemory?: { branchId: string; arcs: SceneArc[]; volumes?: VolumeSummary[]; facts?: TemporalFact[] };
     character: NormalizedCharacterCard;
     characterAvatar?: string;
     characterCatalog?: NormalizedCharacterCard[];
@@ -99,7 +108,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         messages,
         userName,
         chatId = 'default_chat',
-        maxContextTokens = preset.maxContextTokens ?? DEFAULT_CONTEXT_TOKENS,
+        maxContextTokens = Math.min(preset.maxContextTokens ?? defaultConnectionLimit, defaultConnectionLimit),
         maxResponseTokens = preset.maxResponseTokens ?? DEFAULT_RESPONSE_TOKENS,
         timedStates = {},
     } = input;
@@ -175,7 +184,11 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         : input.persona?.description;
     const historyLimit = helper?.config.max_chat_history;
     const visibleHistory = input.interceptedHistory ?? messages.filter(message => !hostMessageHidden(message, input.chatMetadata));
-    const selectedHistory = overrides?.chat_history?.prompts ?? (typeof historyLimit === 'number' ? historyLimit === 0 ? [] : visibleHistory.slice(-historyLimit) : visibleHistory);
+    const memory = !helper ? input.sceneMemory : undefined;
+    const archivedThrough = memory?.arcs.at(-1)?.time.toFloor ?? memory?.volumes?.at(-1)?.toFloor ?? 0;
+    const archivedIds = new Set(messages.filter(node => node.floor < archivedThrough).map(node => node.id));
+    const workingHistory = archivedIds.size ? visibleHistory.filter(message => !archivedIds.has(String('id' in message ? message.id : message.messageId))) : visibleHistory;
+    const selectedHistory = overrides?.chat_history?.prompts ?? (typeof historyLimit === 'number' ? historyLimit === 0 ? [] : workingHistory.slice(-historyLimit) : workingHistory);
     const additionalScanText = (input.injections ?? []).filter(item => item.should_scan).map(item => item.content);
     if (literals) for (const item of input.nativePrompt!.injections) if (item.scan || item.position === 'scanOnly') additionalScanText.push(item.text);
     const expandText = (raw: string, depth = 0, role: 'system' | 'user' | 'assistant' = 'system', worldInfo = false) => templates.expand(raw, depth, role, worldInfo ? 'world_info' : 'prompt');
@@ -280,8 +293,10 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     templates.syncInPlaceMessageContent();
     await templates.hostEvent('generate_before_combine_prompts');
     templates.syncInPlaceMessageContent();
-    const beforeCharEntries = overrides?.world_info_before !== undefined ? [] : activatedEntries.filter((e) => e.position === 'before_char');
-    const afterCharEntries = activatedEntries.filter(
+    // Tavern selects entries by descending priority, then prepends each entry to its output bucket.
+    const bucketOrder = activatedEntries.slice().reverse();
+    const beforeCharEntries = overrides?.world_info_before !== undefined ? [] : bucketOrder.filter((e) => e.position === 'before_char');
+    const afterCharEntries = bucketOrder.filter(
         (e) => overrides?.world_info_after === undefined && (e.position === 'after_char' || !e.position),
     );
     const rawHasHistory = !helper?.raw || (preset.promptSlots ?? []).some(slot => slot.identifier === 'chat_history' && slot.enabled !== false);
@@ -292,6 +307,8 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     const postHistoryBuffer: AssembledChatMessage[] = [];
     const rawLayout: Array<AssembledChatMessage | 'history'> = [];
     const depthMessages: Array<{ message: AssembledChatMessage; depth: number; order: number; category: 'system' | 'lorebook' | 'char' }> = [];
+    const exampleGroups = new Map<AssembledChatMessage, AssembledChatMessage[]>();
+    const emptyPromptSlots: NonNullable<AssembledPromptResult['emptyPromptSlots']> = [];
     let historyInserted = false;
     let insertionDepth: number | undefined;
     let insertionOrder = 100;
@@ -299,6 +316,8 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     let charTokens = 0;
     const preparedWorldInfo = new WeakSet<AssembledChatMessage>();
     const historyContexts = new WeakMap<AssembledChatMessage, string>();
+    const policy = input.historyPolicy ?? historyPolicy({}, input.character.id);
+    const oldHistoryDepths = new Map<string,number>();
     const historySpeakers = new Map(messages.map(node => [node.id, node.speakerName]));
     const categories = new WeakMap<AssembledChatMessage, 'system' | 'lorebook' | 'char' | 'history'>();
     const nativeInjections = literals ? [...input.nativePrompt!.injections, ...(afterScan?.injections ?? [])] : [];
@@ -318,8 +337,9 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         sourceId: string,
         sourceLabel: string,
         category: 'system' | 'lorebook' | 'char' = 'system',
+        prepared = false,
     ) => {
-        const expanded = (category === 'lorebook' ? rawContent : templates.prepare(rawContent, insertionDepth ?? 0, role)).trim();
+        const expanded = (category === 'lorebook' || prepared ? rawContent : templates.prepare(rawContent, insertionDepth ?? 0, role)).trim();
         if (!expanded) return;
         const tokens = countTokens(expanded);
         if (category === 'lorebook') lorebookTokens += tokens;
@@ -330,6 +350,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         if (insertionDepth !== undefined) depthMessages.push({ message, depth: insertionDepth, order: insertionOrder, category });
         else if (helper?.raw) rawLayout.push(message);
         else (historyInserted ? postHistoryBuffer : systemMessages).push(message);
+        return message;
     };
 
     let expandedHistory: AssembledChatMessage[] | undefined;
@@ -337,7 +358,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         const output: AssembledChatMessage[] = [];
         const history = selectedHistory;
         const sourceIds = new Set<string>();
-        const intercepted = input.interceptedHistory === history;
+        const intercepted = !!input.interceptedHistory && !overrides?.chat_history?.prompts;
         const historyId = (message: (typeof history)[number]): string | undefined => intercepted ? (message as InterceptedHistoryMessage).messageId : 'id' in message && typeof message.id === 'string' ? message.id : undefined;
         const positions = new Map<string | undefined, number>(afterScan?.history.length ? history.map((message, index) => [historyId(message), index] as const) : []);
         const edits = new Map((afterScan?.history ?? []).map(edit => [positions.get(edit.from), edit]));
@@ -357,9 +378,12 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             }
             const nodeId = historyId(message);
             const prepare = () => templates.prepare(message.content, history.length - 1 - index, message.role, 'prompt', intercepted);
-            const content = nodeId ? await templates.withMessageContext(nodeId, async () => prepare()) : prepare();
-            const tokens = countTokens(content);
+            const preparedText = nodeId ? await templates.withMessageContext(nodeId, async () => prepare()) : prepare();
             const sourceId = nodeId && !sourceIds.has(nodeId) ? nodeId : `${intercepted ? 'intercepted' : 'helper'}_history_${index}`;
+            const depth = history.length - 1 - index;
+            const content = !helper && nodeId ? workingHistoryText(preparedText,depth,policy) : preparedText;
+            if (!helper && nodeId && depth >= 2) oldHistoryDepths.set(sourceId,depth);
+            const tokens = countTokens(content);
             sourceIds.add(sourceId);
             const prepared = { role: message.role, content, sourceId, sourceLabel: `历史 #${index}`, tokens, estimatedTokens: tokens };
             if (nodeId) historyContexts.set(prepared, nodeId);
@@ -410,11 +434,35 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             continue;
         }
         if (id === 'dialogueExamples' || id === 'dialogue_examples') {
-            for (const entry of activatedEntries.filter((e) => e.position === 'before_example')) {
+            for (const entry of bucketOrder.filter((e) => e.position === 'before_example')) {
                 await pushMsg(entry.role || 'system', entry.content, `wb_${entry.uid}`, `世界书: ${entry.comment}`, 'lorebook');
             }
-            await pushMsg(slot.role || 'system', overrides?.dialogue_examples ?? character.mesExample, 'char_ex', '对话示例', 'char');
-            for (const entry of activatedEntries.filter((e) => e.position === 'after_example')) {
+            const raw = overrides?.dialogue_examples ?? character.mesExample;
+            const text = templates.prepare(raw, insertionDepth ?? 0, 'system').trim();
+            if (!text) emptyPromptSlots.push({ name: slot.name, reason: raw.trim() ? 'expanded-empty' : 'empty' });
+            const intro = typeof preset.rawData?.new_example_chat_prompt === 'string' ? preset.rawData.new_example_chat_prompt : '[Example Chat]';
+            const separator = text ? templates.prepare(intro, insertionDepth ?? 0, 'system').trim() : '';
+            for (const [index, block] of text.split(/<START>/i).entries()) {
+                const body = block.trim();
+                if (!body) continue;
+                const turns = parseDialogueExample(body, userName, character.name);
+                if (!turns.length) {
+                    const message = await pushMsg(slot.role || 'system', body, `char_ex_${index}`, '对话示例', 'char', true);
+                    if (message) exampleGroups.set(message, [message]);
+                    continue;
+                }
+                const group: AssembledChatMessage[] = [];
+                const lead = await pushMsg('system', separator, `char_ex_${index}_start`, '对话示例分隔', 'char', true);
+                if (lead) group.push(lead);
+                for (const [turnIndex, turn] of turns.entries()) {
+                    const message: AssembledChatMessage | undefined = await pushMsg('system', turn.content, `char_ex_${index}_${turnIndex}`, '对话示例', 'char', true);
+                    if (!message) continue;
+                    message.name = turn.name;
+                    group.push(message);
+                }
+                for (const message of group) exampleGroups.set(message, group);
+            }
+            for (const entry of bucketOrder.filter((e) => e.position === 'after_example')) {
                 await pushMsg(entry.role || 'system', entry.content, `wb_${entry.uid}`, `世界书: ${entry.comment}`, 'lorebook');
             }
             continue;
@@ -435,7 +483,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             continue;
         }
         if (id === 'authorsNote' || id === 'authors_note') {
-            for (const entry of activatedEntries.filter((e) => e.position === 'before_an' || e.position === 'an_top')) {
+            for (const entry of bucketOrder.filter((e) => e.position === 'before_an' || e.position === 'an_top')) {
                 await pushMsg(entry.role || 'system', entry.content, `wb_${entry.uid}`, `世界书: ${entry.comment}`, 'lorebook');
             }
             const note = overrides?.chat_history?.author_note ?? slot.content;
@@ -443,7 +491,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
             const content = persona?.position === 2 ? [personaDescription, note].filter(Boolean).join('\n')
                 : persona?.position === 3 ? [note, personaDescription].filter(Boolean).join('\n') : note;
             await pushMsg(slot.role || 'system', content, `preset_${id}`, `预设: ${slot.name}`);
-            for (const entry of activatedEntries.filter((e) => e.position === 'after_an' || e.position === 'an_bottom')) {
+            for (const entry of bucketOrder.filter((e) => e.position === 'after_an' || e.position === 'an_bottom')) {
                 await pushMsg(entry.role || 'system', entry.content, `wb_${entry.uid}`, `世界书: ${entry.comment}`, 'lorebook');
             }
             continue;
@@ -452,7 +500,8 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         const content = !slot.forbidOverrides && id === 'main' && character.systemPrompt ? character.systemPrompt
             : !slot.forbidOverrides && id === 'jailbreak' && character.postHistoryInstructions ? character.postHistoryInstructions : slot.content;
         // Unknown markers with supplied content remain editable and usable.
-        await pushMsg(slot.role || 'system', content, `preset_${id}`, `预设: ${slot.name}`);
+        const message = await pushMsg(slot.role || 'system', content, `preset_${id}`, `预设: ${slot.name}`);
+        if (!message) emptyPromptSlots.push({ name: slot.name, reason: content.trim() ? 'expanded-empty' : 'empty' });
     }
     insertionDepth = undefined;
     if (helper?.raw && !rawHasHistory && !rawHasUserInput) await pushMsg('user', helperUserInput, 'helper_user_input', '临时用户输入');
@@ -513,13 +562,23 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
     }
     insertionDepth = undefined;
     const historyCopies = helper?.raw ? rawLayout.filter(item => item === 'history').length : 1;
-    const depthTokens = depthMessages.reduce((total, item) => total + item.message.tokens, 0);
-    const systemTokens = [...systemMessages, ...postHistoryBuffer, ...rawLayout.filter((item): item is AssembledChatMessage => item !== 'history')].reduce((acc, m) => acc + m.tokens, 0) + depthTokens * historyCopies;
+    const fixedTokenCost = (total: number, message: AssembledChatMessage) => total + (exampleGroups.has(message) ? 0 : message.tokens);
+    const depthTokens = depthMessages.reduce((total, item) => fixedTokenCost(total, item.message), 0);
+    const systemTokens = [...systemMessages, ...postHistoryBuffer, ...rawLayout.filter((item): item is AssembledChatMessage => item !== 'history')]
+        .reduce(fixedTokenCost, 0) + depthTokens * historyCopies;
     if (historyCopies > 1) for (const item of depthMessages) {
         if (item.category === 'char') charTokens += item.message.tokens * (historyCopies - 1);
         if (item.category === 'lorebook') lorebookTokens += item.message.tokens * (historyCopies - 1);
     }
-    const availableForHistory = Math.max(0, Math.floor((maxContextTokens - maxResponseTokens - systemTokens) / Math.max(1, historyCopies)));
+    const volumeMessages = (memory?.volumes ?? []).map(volume => {
+        const content = volumeMessage(volume);
+        return { role:'system' as const, sourceId:`scene:volume:${volume.id}`, sourceLabel:'冻结卷级总纲', content, tokens:tokenizer(content) };
+    });
+    const arcMessages = volumeMessages.concat((memory?.arcs ?? []).map(arc => {
+        const content = arcMessage(arc), tokens = tokenizer(content);
+        return { role: 'system' as const, sourceId: `scene:${arc.id}`, sourceLabel: '冻结场景卷宗', content, tokens };
+    }));
+    const availableForHistory = Math.max(0, Math.floor((maxContextTokens - maxResponseTokens - systemTokens - arcMessages.reduce((sum, message) => sum + message.tokens, 0)) / Math.max(1, historyCopies)));
 
     const pickedHistory: AssembledChatMessage[] = [];
     let historyTokens = 0;
@@ -533,10 +592,12 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         if (content) expandedHistory.push({ role: 'user', content, sourceId: 'helper_user_input', sourceLabel: '临时用户输入', tokens, estimatedTokens: tokens });
     }
     if (hasHistorySlot && !expandedHistory.length) droppedHistoryCount = messages.length;
+    const latestUser = expandedHistory.filter(message => message.role === 'user').at(-1);
     for (let i = expandedHistory.length - 1; i >= 0; i--) {
         const message = expandedHistory[i]!;
         if (historyTokens + message.tokens > availableForHistory && pickedHistory.length > 0) {
             droppedHistoryCount = i + 1;
+            if (latestUser && !pickedHistory.includes(latestUser)) { pickedHistory.push(latestUser); droppedHistoryCount--; }
             break;
         }
         historyTokens += message.tokens;
@@ -555,11 +616,34 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         }
         if (i < pickedHistory.length) historyWithInjections.push(pickedHistory[i]!);
     }
-    const preparedMessages = helper?.raw ? rawLayout.flatMap(item => item === 'history' ? historyWithInjections : [item])
+    let preparedMessages = helper?.raw ? rawLayout.flatMap(item => item === 'history' ? historyWithInjections : [item])
         : [...systemMessages, ...historyWithInjections, ...postHistoryBuffer];
     for (const message of preparedMessages) if (input.messageImages?.[message.sourceId]) message.images = input.messageImages[message.sourceId];
     if (input.messageImages?.helper_user_input?.length && !preparedMessages.some(message => message.sourceId === 'helper_user_input')) {
         preparedMessages.push({ role: 'user', content: '', sourceId: 'helper_user_input', sourceLabel: '图片输入', tokens: 0, images: input.messageImages.helper_user_input });
+    }
+    if (exampleGroups.size) {
+        const count = guardCounter(input.modelName, input.tokenizer, tokenizer);
+        const parameters = input.generationSettings?.parameters ?? {};
+        let available = maxContextTokens - maxResponseTokens - contextMargin(maxContextTokens) - count(JSON.stringify(parameters)) - 4;
+        const costs = new Map<AssembledChatMessage[], number>();
+        for (const message of [...preparedMessages, ...arcMessages]) {
+            const cost = messageCost(message, count);
+            const group = exampleGroups.get(message);
+            if (group) costs.set(group, (costs.get(group) ?? 0) + cost);
+            else available -= cost;
+        }
+        const keptGroups = new Set<AssembledChatMessage[]>();
+        for (const [group, cost] of costs) {
+            if (available < cost) break;
+            keptGroups.add(group);
+            available -= cost;
+        }
+        if (keptGroups.size < costs.size) emptyPromptSlots.push({ name: '对话示例', reason: 'budget' });
+        preparedMessages = preparedMessages.filter(message => {
+            const group = exampleGroups.get(message);
+            return !group || keptGroups.has(group);
+        });
     }
     // Preserve individual template/history contexts until all author text is evaluated.
     const sendingMessages = formatPresetMessages(preparedMessages, { ...preset, rawData: { ...preset.rawData, squash_system_messages: false } },
@@ -580,6 +664,8 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
                 message.content = nodeId ? await templates.withMessageContext(nodeId, async () => templates.finish(await templates.render(message.content, `generate:${index}`, {}, undefined, { generate: true, role: message.role })))
                     : templates.finish(await templates.render(message.content, `generate:${index}`, {}, undefined, { generate: true, role: message.role }));
             }
+            const oldDepth = oldHistoryDepths.get(message.sourceId);
+            if (oldDepth !== undefined && message.content !== original?.content) message.content = workingHistoryText(message.content,oldDepth,policy);
             const after = await templates.loader('generate_after', index, message.content, collectPrompts + before + message.content, expandWorldInfo);
             message.content = before + message.content + after;
             collectPrompts += message.content;
@@ -608,7 +694,7 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         message.tokens = message.estimatedTokens = countTokens(message.content);
         if (message.sourceId?.startsWith('template-inject:')) finalCategories.set(message, 'lorebook');
     }
-    if (preset.rawData?.squash_system_messages) finalMessages = formatPresetMessages(finalMessages,
+    if (preset.rawData?.squash_system_messages && !arcMessages.length && !memory?.facts?.length) finalMessages = formatPresetMessages(finalMessages,
         { ...preset, rawData: { squash_system_messages: true } }, new Map(), userName, character.name);
     const outgoing = await templates.requestReady(finalMessages);
     finalMessages = await templates.generationDataReady(outgoing.messages);
@@ -616,6 +702,32 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         if (literals) message.content = literals.reveal(message.content);
         message.tokens = message.estimatedTokens = tokenizer(message.content);
     }
+    const finalModel = outgoing.generationSettings?.model ?? input.modelName;
+    const finalCount = guardCounter(finalModel, input.tokenizer, finalModel === input.modelName ? tokenizer : await prepareTokenCounter(finalModel, input.tokenizer));
+    const ledger = ledgerMessages(memory?.facts ?? [], finalCount);
+    if (ledger.pinsOverflow) templates.warnings.add('钉选事实超过单轮事实账预算，部分未发送；所有钉选仍保存在账本。');
+    const memoryMessages = [...arcMessages, ...ledger.messages];
+    if (memoryMessages.length) {
+        const changingBooks = new Set(activatedEntries.filter(entry => !entry.constant).map(entry => `wb_${entry.uid}`));
+        const prefixIds = new Set(systemMessages.map(message => message.sourceId).filter(id => !changingBooks.has(id)));
+        finalMessages = [...finalMessages.filter(message => prefixIds.has(message.sourceId)), ...memoryMessages,
+            ...finalMessages.filter(message => !prefixIds.has(message.sourceId))];
+    }
+    const historyIds = expandedHistory.map(message => message.sourceId);
+    const budget = { limit: maxContextTokens, response: maxResponseTokens, historyIds, latestUserId: latestUser?.sourceId };
+    const fixedIds = new Set([...historyIds, ...memoryMessages.map(message => message.sourceId)]);
+    const fixedTokens = memory ? finalMessages.reduce((sum, message) => sum + (fixedIds.has(message.sourceId) ? 0 : messageCost(message, finalCount)), 0) : 0;
+    const trim = () => {
+        const result = guardMessages(finalMessages, budget, finalCount, outgoing.generationSettings?.parameters);
+        finalMessages = result.messages; droppedHistoryCount += result.dropped - result.droppedFacts - result.droppedRecall;
+    };
+    const beforeGuard = new Set(finalMessages.map(message => message.sourceId));
+    const historyIntact = pickedHistory.every(message => beforeGuard.has(message.sourceId));
+    trim();
+    const kept = new Set(finalMessages.map(message => message.sourceId));
+    const firstKept = historyIntact ? messages.find(node => kept.has(node.id)) : messages.find(node => node.floor === input.firstIncludedMessage);
+    if (memoryMessages.length && preset.rawData?.squash_system_messages) finalMessages = formatPresetMessages(finalMessages,
+        { ...preset, rawData: { squash_system_messages: true } }, new Map(), userName, character.name);
     if (!input.mvuExtraAnalysis) {
         const postProcessMode = input.promptPostProcessing ?? resolvePromptPostProcessing(preset);
         if (postProcessMode) {
@@ -626,15 +738,18 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         }
     }
     templates.injections.advance();
+    trim();
     templates.regex.deactivate({ generate: true, basic: true });
     const totalTokens = finalMessages.reduce((acc, m) => acc + m.tokens, 0);
     const categoryTokens = (category: string) => finalMessages.reduce((total, message) => total + (finalCategories.get(message) === category ? message.tokens : 0), 0);
     const finalLorebookTokens = categoryTokens('lorebook'); const finalCharTokens = categoryTokens('char'); const finalHistoryTokens = categoryTokens('history');
-    if (totalTokens + maxResponseTokens > maxContextTokens) templates.warnings.add('模板加载器处理后的提示词超出当前上下文预算；请减少历史或调整上下文长度。');
 
     return {
         messages: finalMessages,
+        ...(emptyPromptSlots.length ? { emptyPromptSlots } : {}),
+        recallBeforeFloor: !helper && !input.interceptedHistory && !afterScan?.history?.length && firstKept ? Math.max(archivedThrough + 1, firstKept.floor + 1) : archivedThrough + 1,
         generationSettings: outgoing.generationSettings,
+        ...(memory && { sceneBudget: { branchId: memory.branchId, fixedTokens } }),
         compatibilityWarnings: [...templates.warnings],
         activatedLorebookEntries: literals ? activatedEntries.map(entry => ({ ...entry, content: literals.reveal(entry.content) })) : activatedEntries,
         nextTimedStates: scanResult.nextTimedStates,
@@ -650,4 +765,22 @@ async function assemble(input: AssemblePromptInput, templates: TemplateRuntime, 
         },
         droppedHistoryCount,
     };
+}
+
+function parseDialogueExample(block: string, userName: string, characterName: string) {
+    const speakers = [
+        { prefix: `${userName}:`, name: 'example_user' },
+        { prefix: `${characterName}:`, name: 'example_assistant' },
+    ];
+    const turns: Array<{ name: string; content: string }> = [];
+    for (const line of block.split(/\r?\n/)) {
+        const speaker = speakers.find(item => line.startsWith(item.prefix));
+        const previous = turns.at(-1);
+        if (speaker && speaker.name !== previous?.name) {
+            turns.push({ name: speaker.name, content: line.slice(speaker.prefix.length).trimStart() });
+        } else if (previous) {
+            previous.content += `\n${line}`;
+        }
+    }
+    return turns;
 }

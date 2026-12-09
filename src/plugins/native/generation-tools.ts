@@ -53,6 +53,7 @@ export async function streamStoryWithNativeTools(req: StreamCompletionRequest, o
         signal.throwIfAborted();
         let callingTool = false;
         const result = await streamLlmCompletion({ ...req, includeBody, messages,
+            prepareAndroidDraft: undefined,
             parameters: { ...req.parameters, tools: definitions, tool_choice: round < rounds ? 'auto' : 'none' },
             onToolCall: () => { callingTool = true; onPreview(null); },
             onToken: (content, reasoning = '') => { if (!callingTool) onPreview({ content, reasoning }); },

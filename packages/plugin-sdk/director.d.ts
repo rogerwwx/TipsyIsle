@@ -17,7 +17,7 @@ export interface ImageModelRequest { kind: 'image'; connection: string; singleSu
 export type ProseAnchorSpec = { kind: 'paragraph'; index: number; excerpt?: string } | { kind: 'marker'; token: string } | { kind: 'footer' };
 export interface ReplyMediaSurfaceAction { id: string; label: string; title?: string; kind?: 'action' | 'command'; commandId?: string }
 export interface ReplyMediaTake { id: string; seed?: number; prompt?: string; createdAt: number }
-export interface ImagePromptReceipt { model: string; sections: { label: string; text: string }[] }
+export interface ImagePromptReceipt { model: string; sections: { label: string; text: string }[]; references?:{label:string;image?:MediaRef}[] }
 export interface ReplyMediaItem { slotId: string; status: 'developing' | 'ready' | 'failed'; label: string; subtitle?: string; revision?: string; generationId?: string; group?: string; aspectRatio?: AspectRatio; palette?: [string,string]; presentation?: 'editorial' | 'bookmark' | 'polaroid'; anchor?: ProseAnchorSpec; commandId?: string; actions?: ReplyMediaSurfaceAction[]; takes?: ReplyMediaTake[]; activeTake?: number }
 export interface StageCue { revision: string; backdropMediaId?: string; blurPx?: number; dimming?: number; ambientTint?: string; overrideThemeWallpaper?: boolean }
 export interface MediaAction { slotId: string; action: 'reroll' | 'previous' | 'next' | 'bookmark' | 'stage' | 'custom'; customId?: string; target: MessageRef }

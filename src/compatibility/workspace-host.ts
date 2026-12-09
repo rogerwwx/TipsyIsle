@@ -3,7 +3,8 @@ import { activePlugins, nativePluginStore } from '../plugins/native/catalog';
 import { connectionStore } from '../plugins/native/connections';
 import { openMessagePluginPicker } from '../plugins/native/PluginCommands';
 import { readNativeAfterScan } from '../plugins/native/generation-stages';
-import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
+import { DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
+import { effectiveContextLimit } from '../pipeline/context-budget';
 import { copyTextToClipboard } from '../core/clipboard';
 import { helperRenderDepth, preloadsMessageHtml } from './render-settings';
 import { installCompatibilityHost, syncCompatibilityFrame, publishCompatibilityGenerationProgress, commandCompatibilityRuntime } from './runtime-client';
@@ -175,7 +176,7 @@ export function workspaceCompatibilitySnapshot(timing?: { floorsMs: number; chec
             old.bookDependency = bookDependency;
             return old.value;
         }
-        const { branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, luminaDirections, nativeAttachments, ...publicNode } = node;
+        const { volumes, ledgerEntries, sceneArcs, branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, luminaDirections, nativeAttachments, ...publicNode } = node;
         const value = {
             ...publicNode,
             content,
@@ -206,7 +207,7 @@ export function workspaceCompatibilitySnapshot(timing?: { floorsMs: number; chec
         generating: state.isGenerating || state.helperGenerationCount > 0, assembledMessages: state.lastAssembledPrompt?.messages ?? [],
         nativeMessageMenu: nativeMenu,
         modelSettings: { source: String(settings['api.chat_completion_source'] ?? 'openai'), model: String(settings['api.model'] ?? ''), stream: settings['api.stream'] !== false,
-            maxContext: Number(settings['sampler.context_max_tokens'] ?? preset.maxContextTokens ?? DEFAULT_CONTEXT_TOKENS), maxResponse: Number(settings['sampler.max_tokens'] ?? preset.maxResponseTokens ?? DEFAULT_RESPONSE_TOKENS) },
+            maxContext: effectiveContextLimit(settings), maxResponse: Number(settings['sampler.max_tokens'] ?? preset.maxResponseTokens ?? DEFAULT_RESPONSE_TOKENS) },
         mvuExtraAnalysisActive: state.mvuExtraAnalysisActive,
         helperRenderDepth: renderDepth,
         mvuSettings: { updateChat: mvu['mvu.update_chat'] === true, sendasAssistant: mvu['mvu.sendas_assistant'] === true,

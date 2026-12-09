@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { GenerationInput, MessageRef, PromptStageInput, WorldActivation } from '../../../packages/plugin-sdk/index.js';
 import { prepareTokenCounter } from '../../pipeline/token-counter';
+import { defaultConnectionLimit } from '../../pipeline/context-budget';
 import type { AssemblePromptInput } from '../../pipeline/prompt-assembler';
 import type { LiteralHistoryEdit, LiteralInjection, NativeAfterScan, NativePromptInput } from '../../pipeline/native-prompt-input';
 import { hostMessageHidden } from '../../compatibility/chat-message-codec';
@@ -36,7 +37,8 @@ export async function prepareNativePrompt(input: AssemblePromptInput, kind: Gene
     const view = liveStory(), route = view.route;
     if (!route) return;
     const id = crypto.randomUUID();
-    const byId = new Map(input.messages.filter(settled).map(node => [node.id, messageRef(node)]));
+    const archivedThrough = input.sceneMemory?.arcs.at(-1)?.time.toFloor ?? input.sceneMemory?.volumes?.at(-1)?.toFloor ?? 0;
+    const byId = new Map(input.messages.filter(node => settled(node) && node.floor >= archivedThrough).map(node => [node.id, messageRef(node)]));
     const historyIds = (input.interceptedHistory ?? input.messages.filter(node => !hostMessageHidden(node, input.chatMetadata)))
         .map(row => 'id' in row ? row.id : row.messageId).filter((id): id is string => typeof id === 'string' && byId.has(id));
     const history = { first: byId.get(historyIds[0]) ?? null, last: byId.get(historyIds.at(-1) ?? '') ?? null, count: historyIds.length };
@@ -49,7 +51,7 @@ export async function prepareNativePrompt(input: AssemblePromptInput, kind: Gene
         return;
     }
     signal.throwIfAborted();
-    let remaining = Math.min(totalLimit, Math.max(0, (input.maxContextTokens ?? 262144) - (input.maxResponseTokens ?? 8192)));
+    let remaining = Math.min(totalLimit, Math.max(0, (input.maxContextTokens ?? defaultConnectionLimit) - (input.maxResponseTokens ?? 8192)));
     const used = new Map<string, number>();
     const budget = (pluginId: string) => Math.min(pluginLimit - (used.get(pluginId) ?? 0), remaining);
     const spend = (pluginId: string, tokens: number) => { used.set(pluginId, (used.get(pluginId) ?? 0) + tokens); remaining -= tokens; };

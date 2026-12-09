@@ -1,0 +1,6 @@
+[env]
+WRY_RUSTWEBVIEW_CLASS_EXTENSION = '''
+    override fun onPause() {
+        if ((context as? MainActivity)?.deferGenerationPause() != true) super.onPause()
+    }
+'''

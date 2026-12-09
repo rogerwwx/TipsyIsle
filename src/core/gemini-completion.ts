@@ -1,4 +1,6 @@
 import { geminiEndpoint, geminiHeaders } from './gemini-endpoint';
+import { googleSpeakerName, mergeGoogleTurns, prefixGoogleText } from './gemini-messages.mjs';
+import { providerUsage } from './provider-usage.mjs';
 import { platformFetch } from './native-runtime';
 import type { CompletionToolCall, StreamCompletionRequest } from './platform-bridge';
 import { GEMINI_SAFETY_SETTINGS, PROMPT_PLACEHOLDER } from './prompt-post-process';
@@ -52,10 +54,11 @@ function contentText(content: unknown, name?: string): string {
           ? content.map(part => (typeof part === 'string' ? part : part?.type === 'text' ? String(part.text ?? '') : '')).join('\n')
           : '';
     if (!raw) return '';
-    return name ? `${name}: ${raw}` : raw;
+    return prefixGoogleText(raw, name);
 }
 
-async function conversation(req: StreamCompletionRequest) {
+export async function buildGeminiConversation(req: Pick<StreamCompletionRequest, 'model' | 'messages' | 'useSystemPrompt' | 'promptNames' | 'signal'>,
+    resolveImage = imagePart) {
     const model = req.model.trim().replace(/^models\//, '');
     const useSysPrompt = req.useSystemPrompt !== false && !/^gemma-?3/i.test(model);
     const noPrefillModel = /gemini-3\.[67]-flash|gemini-3\.5-flash-lite/i.test(model);
@@ -63,16 +66,14 @@ async function conversation(req: StreamCompletionRequest) {
     const contents: { role: 'user' | 'model'; parts: Part[] }[] = [];
     const addParts = (role: 'user' | 'model', parts: Part[]) => {
         if (!parts.length) return;
-        const previous = contents.at(-1);
-        if (previous?.role === role) previous.parts.push(...parts);
-        else contents.push({ role, parts });
+        contents.push({ role, parts });
     };
     const toolIds = Number(/^gemini-(\d+)/i.exec(model)?.[1]) >= 3;
     let startIndex = 0;
     if (useSysPrompt) {
         while (startIndex < req.messages.length - 1 && req.messages[startIndex].role === 'system') {
             const message = req.messages[startIndex];
-            const named = contentText(message.content, 'name' in message ? message.name : undefined);
+            const named = contentText(message.content, googleSpeakerName(message.name, req.promptNames));
             if (named) system.push(named);
             startIndex++;
         }
@@ -90,19 +91,19 @@ async function conversation(req: StreamCompletionRequest) {
             if (reasoningSig) {
                 parts.push({ text: ('reasoning_content' in message ? message.reasoning_content : undefined) ?? '', thought: true, thoughtSignature: reasoningSig });
             }
-            const namePrefix = 'name' in message ? message.name : undefined;
+            const namePrefix = googleSpeakerName(message.name, req.promptNames);
             if (Array.isArray(message.content)) {
                 let firstText = true;
                 for (const item of message.content) {
                     if (item?.type === 'text') {
                         const textVal = String(item.text ?? '');
                         if (textVal) {
-                            const txt = firstText && namePrefix ? `${namePrefix}: ${textVal}` : textVal;
+                            const txt = firstText ? prefixGoogleText(textVal, namePrefix) : textVal;
                             firstText = false;
                             parts.push({ text: txt });
                         }
                     } else if (item?.type === 'image_url' && typeof (item.image_url as any)?.url === 'string') {
-                        parts.push(await imagePart((item.image_url as any).url, req.signal));
+                        parts.push(await resolveImage((item.image_url as any).url, req.signal));
                     }
                 }
             } else {
@@ -113,7 +114,7 @@ async function conversation(req: StreamCompletionRequest) {
                 if (thinkMatch) {
                     parts.push({ text: thinkMatch[1], thought: true, thoughtSignature: msgSig });
                 } else {
-                    const named = namePrefix && rawText ? `${namePrefix}: ${rawText}` : rawText;
+                    const named = prefixGoogleText(rawText, namePrefix);
                     if (named) {
                         parts.push(msgSig && message.role === 'assistant' && !('tool_calls' in message && message.tool_calls?.length)
                             ? { text: named, thoughtSignature: msgSig }
@@ -121,7 +122,7 @@ async function conversation(req: StreamCompletionRequest) {
                     }
                 }
             }
-            if ('images' in message && message.images?.length) parts.push(...await Promise.all(message.images.map(url => imagePart(url, req.signal))));
+            if ('images' in message && message.images?.length) parts.push(...await Promise.all(message.images.map(url => resolveImage(url, req.signal))));
             if ('tool_calls' in message && message.tool_calls?.length) {
                 for (const [callIdx, call] of message.tool_calls.entries()) {
                     const callSig = call.thought_signature
@@ -142,7 +143,7 @@ async function conversation(req: StreamCompletionRequest) {
         }
     }
     if (!contents.length) contents.push({ role: 'user', parts: [{ text: PROMPT_PLACEHOLDER }] });
-    return { contents, ...(system.length ? { systemInstruction: { parts: [{ text: system.join('\n\n') }] } } : {}) };
+    return { contents: mergeGoogleTurns(contents), ...(system.length ? { systemInstruction: { parts: [{ text: system.join('\n\n') }] } } : {}) };
 }
 
 function thinkingConfig(model: string, level: unknown): JsonObject | undefined {
@@ -218,7 +219,7 @@ export async function requestGeminiCompletion(req: StreamCompletionRequest): Pro
         : mode
           ? { toolConfig: { functionCallingConfig: { mode, ...(allowedName ? { allowedFunctionNames: [allowedName] } : {}) } } }
           : {};
-    const body = structuredClone({ ...await conversation(req), generationConfig, safetySettings: GEMINI_SAFETY_SETTINGS,
+    const body = structuredClone({ ...await buildGeminiConversation(req), generationConfig, safetySettings: GEMINI_SAFETY_SETTINGS,
         ...(declarations.length ? { tools: [{ functionDeclarations: declarations }] } : {}),
         ...toolConfigBlock,
         ...overrides });
@@ -227,7 +228,7 @@ export async function requestGeminiCompletion(req: StreamCompletionRequest): Pro
     if (!headers.has('content-type')) headers.set('content-type', 'application/json');
     if (streaming && !headers.has('accept')) headers.set('accept', 'text/event-stream');
     req.signal?.throwIfAborted();
-    return platformFetch(endpoint.href, { method: 'POST', headers, body: JSON.stringify(body), signal: req.signal });
+    return platformFetch(endpoint.href, { method: 'POST', headers, body: JSON.stringify(body), signal: req.signal }, false, true, req.prepareAndroidDraft);
 }
 
 interface GeminiReply {
@@ -236,7 +237,7 @@ interface GeminiReply {
     candidates?: { index?: number; finishReason?: string; finishMessage?: string; content?: { parts?: {
         text?: string; thought?: boolean | string; thoughtSignature?: string; functionCall?: { id?: string; name?: string; args?: JsonObject };
     }[] } }[];
-    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number };
+    usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number; thoughtsTokenCount?: number; cachedContentTokenCount?: number };
 }
 
 function mapGeminiFinishReason(reason?: string): string | undefined {
@@ -248,6 +249,7 @@ function mapGeminiFinishReason(reason?: string): string | undefined {
 
 export function geminiReplyAdapter() {
     let toolIndex = 0;
+    const captureUsage = providerUsage('gemini');
     return (reply: GeminiReply, streaming: boolean) => {
         if (reply.error) return { error: reply.error };
         if (reply.promptFeedback?.blockReason && reply.promptFeedback.blockReason !== 'BLOCK_REASON_UNSPECIFIED') {
@@ -285,13 +287,10 @@ export function geminiReplyAdapter() {
                 ...(streaming ? { delta: message } : { message }),
             }];
         });
-        const meta = reply.usageMetadata;
-        const promptTokens = typeof meta?.promptTokenCount === 'number' ? meta.promptTokenCount : undefined;
-        const outputTokens = typeof meta?.candidatesTokenCount === 'number' || typeof meta?.thoughtsTokenCount === 'number'
-            ? (meta?.candidatesTokenCount ?? 0) + (meta?.thoughtsTokenCount ?? 0) : undefined;
+        const usage = captureUsage(reply);
         return {
             choices,
-            ...(promptTokens !== undefined || outputTokens !== undefined ? { usage: { prompt_tokens: promptTokens, completion_tokens: outputTokens } } : {}),
+            ...(usage ? { usage } : {}),
         };
     };
 }

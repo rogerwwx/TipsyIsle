@@ -6,6 +6,12 @@ import type { LuminaPlan } from '../../../packages/plugin-sdk/lumina-plan';
 
 export interface AttachmentRecord {owner:string; version:number; revision:string; value:Json; continuation?:Json; slots:ReplyMediaItem[]; recovery?:string}
 export interface LegacyDirectionRecord {owner:string; plan:LuminaPlan; cast:Json[]; scheduledFloor?:number; recovery?:string}
+export function mediaAttachment(node:ChatMessageNode,swipe:string,plugin:InstalledPlugin,revision?:string):{attachment:Json;continuation?:Json}{
+    const record=node.nativeAttachments?.[swipe]?.[plugin.manifest.id];
+    if(record?.owner===plugin.fingerprint && (!revision||record.revision===revision))return {attachment:record.value,continuation:record.continuation};
+    const legacy=plugin.manifest.id===LUMINA_PLUGIN_ID?node.luminaDirections?.[swipe]:undefined;
+    return {attachment:legacy?.owner===plugin.fingerprint && (!revision||legacy.plan.revision===revision)?{plan:legacy.plan,cast:legacy.cast} as unknown as Json:null};
+}
 export function attachmentProviders(plugins:InstalledPlugin[]){
     return plugins.filter(plugin=>{const spec=plugin.manifest.replyAttachment;
         return !!spec && plugin.settings[spec.modeSetting]===spec.modeValue && (!spec.enabledSetting || plugin.settings[spec.enabledSetting]!==false);});

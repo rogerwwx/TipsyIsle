@@ -50,7 +50,7 @@ function Permissions({ permissions, added, grants }: { permissions: Permission[]
     </li>)}</ul> : <p className="ttm-settings-note">没有申请权限。</p>;
 }
 
-function PluginSetting({ field, value, lumina, onChange }: { field: SettingField; value: SettingValue; lumina: boolean; onChange(value: SettingValue): void }) {
+export function PluginSetting({ field, value, lumina, onChange }: { field: SettingField; value: SettingValue; lumina: boolean; onChange(value: SettingValue): void }) {
     const control = field.type === 'boolean' ? <input type="checkbox" checked={value === true} onChange={event => onChange(event.currentTarget.checked)} />
             : field.type === 'select' ? <select className="ttm-select-input" value={String(value)} onChange={event => onChange(event.currentTarget.value)}>{field.options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}</select>
             : lumina && field.id === 'art_direction' && field.type === 'text' ? <textarea className="ttm-native-input ttm-textarea" rows={3} maxLength={2000} value={String(value)} onChange={event => onChange(event.currentTarget.value)} />
@@ -83,7 +83,7 @@ function PluginState({ plugin, busy }: { plugin: InstalledPlugin; busy: boolean 
     return <span className="ttm-native-state" data-state={busy ? 'busy' : running ? 'on' : plugin.enabled ? 'unavailable' : 'off'}>{label}</span>;
 }
 
-function PluginLogs({ id }: { id: string }) {
+export function PluginLogs({ id }: { id: string }) {
     const entries = nativePluginStore.useStore(state => state.diagnostics[id] ?? emptyDiagnostics);
     const [failuresOnly, setFailuresOnly] = useState(false);
     const [feedback, setFeedback] = useState('');

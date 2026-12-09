@@ -1,10 +1,13 @@
 import { freeChatName } from '../chat-archives';
+import { effectiveContextLimit } from '../../pipeline/context-budget';
+import { historyPolicy } from '../../pipeline/narrative-text';
+import { scenePath } from './scene-memory';
 import { presetSamplingParameters } from '../../core/generation-settings';
 import { resolvePromptPostProcessing } from '../../core/prompt-post-process';
 import { runPromptPipelineAsync } from '../../pipeline/pipeline-worker-client';
 import { templatePreparationKey } from '../../pipeline/template-lifecycle';
 import { getSchemaValues, schemaRegistryStore } from '../../registry/schema-registry';
-import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
+import { DEFAULT_RESPONSE_TOKENS } from '../../core/generation-defaults';
 import { scopedVariableStore, resolveMergedVariables, getScopedVariables } from '../scoped-variable-store';
 import { CompatibilityConnectionChangedError } from '../../compatibility/runtime-client';
 import type { PromptInjection } from '../../compatibility/contracts';
@@ -113,7 +116,8 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
     const binding = getCharacterWorldbooks(character, state);
     const schemaValues = getSchemaValues();
     const mvu = getEffectiveMvuSettings(state);
-    const maxContextTokens = Number(schemaValues['sampler.context_max_tokens'] ?? DEFAULT_CONTEXT_TOKENS);
+    const maxContextTokens = effectiveContextLimit(schemaValues);
+    const memory = schemaValues['memory.profile'] || state.messages.some(node => node.ledgerEntries?.length || node.sceneArcs?.some(arc => arc.factChanges?.length)) ? scenePath(state) : undefined;
     const maxResponseTokens = Number(schemaValues['sampler.max_tokens'] ?? DEFAULT_RESPONSE_TOKENS);
     const worldinfoSettings = { ...defaultWorldinfoSettings, ...scopedVariableStore.getState().extension.tipsy_worldinfo,
         context_percentage: Number(schemaValues['lorebook.budget_percent'] ?? defaultWorldinfoSettings.context_percentage),
@@ -129,6 +133,7 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         characterCatalog: promptCatalog,
         modelName: String(schemaValues['api.model'] ?? ''),
         tokenizer: (schemaValues['sampler.tokenizer'] ?? 'auto') as AssemblePromptInput['tokenizer'],
+        historyPolicy: historyPolicy(schemaValues,character.id),
         generationSettings: { model: String(schemaValues['api.model'] ?? ''), stream: schemaValues['api.stream'] !== false,
             source: String(schemaValues['api.chat_completion_source'] ?? 'openai'), parameters: presetSamplingParameters(preset, schemaValues) },
         promptPostProcessing: resolvePromptPostProcessing(preset, schemaValues),
@@ -138,7 +143,8 @@ export function createPromptAssemblyInput(injections: PromptInjection[] = [], cl
         primaryWorldbookName: binding.primary,
         characterWorldbooks: binding,
         worldbookGroups: getWorldbookGroups(state),
-        messages: getActiveChatMessages(state).map(({ branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node }) => ({ ...node, content: routeContent(node, state.chatMetadata) })),
+        sceneMemory: memory && { branchId: memory.branchId, arcs: schemaValues['memory.profile'] ? memory.loose.map(({factChanges, ...arc}) => arc) : [], volumes: schemaValues['memory.profile'] ? memory.volumes : [], facts: memory.facts },
+        messages: getActiveChatMessages(state).map(({ volumes, ledgerEntries, sceneArcs, branchBases, branchStates, nativePluginOpeningRoutes, nativePluginReplies, luminaDirections, nativeAttachments, ...node }) => ({ ...node, content: routeContent(node, state.chatMetadata) })),
         chatMetadata: state.chatMetadata?.[hostHiddenKey] ? { [hostHiddenKey]: state.chatMetadata[hostHiddenKey] } : undefined,
         userName: state.userName,
         persona: getActivePersona(state),

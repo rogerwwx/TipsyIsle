@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-tipsy-media-submit"
+description = "Enables the tipsy_media_submit command without any pre-configured scope."
+commands.allow = ["tipsy_media_submit"]
+
+[[permission]]
+identifier = "deny-tipsy-media-submit"
+description = "Denies the tipsy_media_submit command without any pre-configured scope."
+commands.deny = ["tipsy_media_submit"]

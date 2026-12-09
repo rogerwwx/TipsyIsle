@@ -13,6 +13,9 @@ import { openPluginMessageCommand } from './PluginCommands';
 import { getSandboxMountedKeys, sandboxMediaStore } from './sandbox-media-bridge';
 import './reply-media.css';
 import { createPhotoStack, photoGroups } from './photo-stack';
+import { FilmActionSheet } from './FilmActionSheet';
+import { filmMenuSvg } from './film-menu';
+import { studioSlot } from './studio-slot';
 
 function useImage(owner: string, id?: string) {
     const [state, setState] = useState<{ id: string; url: string; blob: Blob; name: string }>();
@@ -106,7 +109,7 @@ export function FilmLightbox({ slot: initial, group, onClose }: { slot: MediaPro
     const frameBadge = grouped ? `镜 ${group.indexOf(slot)+1} / ${group.length}` : `Take ${index + 1} / ${Math.max(1, takes.length)}`;
 
     return createPortal(
-        <div className="ti-film-lightbox" role="dialog" aria-modal="true" aria-label={item.label} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+        <div className="ti-film-lightbox" data-silver={!!studioSlot(slot.plugin.manifest)} role="dialog" aria-modal="true" aria-label={item.label} onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
             {media && <div className="ti-film-lightbox-ambient" aria-hidden="true" style={{ backgroundImage: `url(${media.url})` }} />}
             <div className="ti-film-lightbox-vignette" aria-hidden="true" />
 
@@ -242,12 +245,6 @@ export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaP
                     <span className="ti-bookmark-gem" aria-hidden="true">✦</span>
                     <span>{item.label}</span>
                 </button>
-                {media && (
-                    <div className="ti-margin-preview" aria-hidden="true">
-                        <img src={media.url} alt="" />
-                        <span>{item.label}</span>
-                    </div>
-                )}
                 {fault && <span role="alert" className="ti-margin-fault">{fault}</span>}
             </div>
         );
@@ -256,6 +253,7 @@ export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaP
     const paletteA = item.palette?.[0] ?? '#221c17';
     const paletteB = item.palette?.[1] ?? '#3b2e23';
     const developing = item.status === 'developing';
+    const silver=!!studioSlot(slot.plugin.manifest);
     const polaroid = layout === 'im-messenger' || item.presentation === 'polaroid';
 
     return (
@@ -264,9 +262,10 @@ export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaP
                 className={`ti-darkroom${polaroid ? ' ti-polaroid' : ''}${imgLoaded ? ' is-revealed' : ''}`}
                 style={{
                     aspectRatio: (item.aspectRatio ?? '3:2').replace(':', ' / '),
-                    backgroundImage: `linear-gradient(135deg, ${paletteA}, ${paletteB})`,
+                    backgroundImage: silver?'linear-gradient(135deg,#13151A,#0B0C0F)':`linear-gradient(135deg, ${paletteA}, ${paletteB})`,
                 }}
                 aria-busy={developing}
+                data-silver={silver}
             >
                 {developing && <div className="ti-darkroom-shimmer" aria-hidden="true" />}
                 {media && (
@@ -293,16 +292,16 @@ export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaP
                 <div className="ti-film-dock" hidden={slot.waiting}>
                     <button
                         type="button"
-                        className={`ti-film-dock-toggle${toolsOpen ? ' is-open' : ''}`}
+                        className={`ti-film-dock-toggle${silver?' ti-film-menu':''}${toolsOpen ? ' is-open' : ''}`}
                         aria-expanded={toolsOpen}
                         aria-label={toolsOpen ? '收起胶片操作栏' : '展开胶片操作栏'}
                         title={toolsOpen ? '收起操作' : '浮光暗房工具'}
                         onClick={() => setToolsOpen(v => !v)}
                     >
-                        {toolsOpen ? <span aria-hidden="true">✕</span> : <ApertureIcon size={14} />}
-                        {takes.length > 1 && <span className="ti-film-dock-badge">Take {index + 1}/{takes.length}</span>}
+                        {silver ? <span aria-hidden="true" dangerouslySetInnerHTML={{__html:filmMenuSvg}}/> : toolsOpen ? <span aria-hidden="true">✕</span> : <ApertureIcon size={14} />}
+                        {!silver && takes.length > 1 && <span className="ti-film-dock-badge">Take {index + 1}/{takes.length}</span>}
                     </button>
-                    <div className="ti-film-tools" data-open={toolsOpen ? 'true' : 'false'}>
+                    {!silver && <div className="ti-film-tools" data-open={toolsOpen ? 'true' : 'false'}>
                         {takes.length > 1 && (
                             <>
                                 {button('previous', '‹', '上一帧')}
@@ -341,9 +340,10 @@ export function Darkroom({ slot, group }: { slot: MediaProjection; group?:MediaP
                             </>
                         )}
                         {canDeleteFilm(slot.plugin, item) && button('delete', '删除', '删除插图')}
-                    </div>
+                    </div>}
                 </div>
             </figure>
+            {silver && toolsOpen && <FilmActionSheet slot={slot} onZoom={()=>setLightbox(true)} onClose={()=>setToolsOpen(false)}/>}
             {lightbox && <FilmLightbox slot={slot} group={group} onClose={() => setLightbox(false)} />}
         </>
     );

@@ -20,6 +20,7 @@ export interface SandboxMediaPayload {
     takeIndex: number;
     takeCount: number;
     canStage: boolean;
+    studioSheet?:boolean;
     canDelete?: boolean;
     mediaId?: string;
     blob?: Blob;
@@ -433,6 +434,7 @@ export function installSandboxMediaBridge(
     reportHeight: () => void,
     makeStack:typeof import('../plugins/native/photo-stack').createPhotoStack,
     groupsFor:typeof import('../plugins/native/photo-stack').photoGroups,
+    menuSvg:string, menuCss:string,
 ) {
     type SlotNode = {
         slot: SandboxMediaPayload;
@@ -464,6 +466,8 @@ export function installSandboxMediaBridge(
 .ti-sbx-corners { position: absolute; inset: 7px; pointer-events: none; z-index: 1; opacity: 0.6; background: linear-gradient(#e8b86d, #e8b86d) 0 0 / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 0 / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 0 / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 0 / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 100% / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 0 100% / 1.25px 10px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 100% / 10px 1.25px no-repeat, linear-gradient(#e8b86d, #e8b86d) 100% 100% / 1.25px 10px no-repeat; }
 .ti-sbx-darkroom img { position: absolute; inset: 0; width: 100%; height: 100%; max-width: 100%; object-fit: contain; opacity: 0; filter: blur(8px); transform: scale(1.015); transition: opacity 0.44s ease-out, filter 0.44s ease-out, transform 0.44s ease-out; }
 .ti-sbx-darkroom img.is-loaded { opacity: 1; filter: blur(0); transform: scale(1); }
+.ti-sbx-darkroom[data-silver=true] {color:#f2f4f8;border-color:#ffffff26;}
+.ti-sbx-darkroom[data-silver=true] :is(.ti-sbx-corners,.ti-sbx-shimmer,.ti-sbx-caption,.ti-sbx-dock) {filter:grayscale(1);}
 .ti-sbx-shimmer { position: absolute; inset: 0; pointer-events: none; background: radial-gradient(circle at 50% 45%, rgba(232, 168, 92, 0.2), transparent 62%), linear-gradient(110deg, transparent 18%, rgba(246, 212, 148, 0.2) 48%, transparent 78%); background-size: 100% 100%, 220% 100%; animation: ti-sbx-shimmer 2.1s ease-in-out infinite; }
 @keyframes ti-sbx-shimmer { 0% { background-position: 0 0, 180% 0; } 100% { background-position: 0 0, -80% 0; } }
 .ti-sbx-caption { position: absolute; left: 0; right: 0; bottom: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; background: linear-gradient(180deg, transparent 0%, rgba(16, 13, 10, 0.62) 52%, rgba(12, 10, 8, 0.88) 100%); color: #fff8e7; padding: 1.45em 0.8rem 0.55rem; text-shadow: 0 1px 4px rgba(0, 0, 0, 0.65); pointer-events: none; z-index: 1; font-size: 12.5px; }
@@ -479,9 +483,10 @@ export function installSandboxMediaBridge(
 .ti-sbx-tools button:hover, .ti-sbx-tools button:focus-visible { background: rgba(232, 184, 109, 0.2); color: #fff6df; }
 .ti-sbx-tools button:disabled, .ti-sbx-bookmark button:disabled { opacity: 0.55; cursor: default; }
 .ti-sbx-tools span { font-variant-numeric: tabular-nums; padding: 0 4px; color: #e8b86d; }
-.ti-sbx-bookmark { display: flex; justify-content: flex-end; margin: 0.25em 0; }
+.ti-sbx-bookmark { display:block;max-width:100%;text-align:end;clear:both;margin:8px 0; }
 .ti-sbx-bookmark button { display: inline-flex; align-items: center; gap: 5px; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 10px; min-height: 28px; font-size: 12px; font-weight: 600; background: linear-gradient(135deg, #f3cf8d, #d89b46); color: #2c1d0a; border: 1px solid rgba(255, 240, 200, 0.45); border-radius: 999px; box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35); }
 `;
+        style.textContent+=menuCss;
         head.appendChild(style);
     };
 
@@ -533,6 +538,7 @@ export function installSandboxMediaBridge(
             btn.disabled = isBusy;
             btn.title = `${slot.label} · 展开画卷`;
             btn.textContent = `✦ ${slot.label}`;
+            btn.style.maxWidth='min(100%,16rem)';btn.style.display='inline-block';
             btn.addEventListener('click', () => trigger('bookmark'));
             box.appendChild(btn);
             wrapper.appendChild(box);
@@ -541,6 +547,7 @@ export function installSandboxMediaBridge(
 
         const figure = document.createElement('figure');
         figure.className = 'ti-sbx-darkroom';
+        figure.setAttribute('data-silver',String(!!slot.studioSheet));
         figure.style.aspectRatio = (slot.aspectRatio || '3:2').replace(':', ' / ');
         const p0 = slot.palette?.[0] || '#221c17';
         const p1 = slot.palette?.[1] || '#3b2e23';
@@ -597,7 +604,7 @@ export function installSandboxMediaBridge(
             dockToggle.setAttribute('aria-label', isOpen ? '收起胶片操作栏' : '展开胶片操作栏');
             dockToggle.title = isOpen ? '收起操作' : '浮光暗房工具';
             while (dockToggle.firstChild) dockToggle.removeChild(dockToggle.firstChild);
-            if (isOpen) {
+            if(slot.studioSheet){dockToggle.classList.add('ti-film-menu');dockToggle.innerHTML=menuSvg;}else if (isOpen) {
                 const closeMark = document.createElement('span');
                 closeMark.textContent = '✕';
                 dockToggle.appendChild(closeMark);
@@ -607,7 +614,7 @@ export function installSandboxMediaBridge(
                 ring.setAttribute('aria-hidden', 'true');
                 dockToggle.appendChild(ring);
             }
-            if (slot.takeCount > 1) {
+            if (!slot.studioSheet && slot.takeCount > 1) {
                 const badge = document.createElement('span');
                 badge.textContent = `Take ${slot.takeIndex + 1}/${slot.takeCount}`;
                 dockToggle.appendChild(badge);
@@ -615,6 +622,7 @@ export function installSandboxMediaBridge(
         };
 
         dockToggle.addEventListener('click', () => {
+            if(slot.studioSheet){trigger('tools');return;}
             if (openToolKeys.has(slot.key)) openToolKeys.delete(slot.key);
             else openToolKeys.add(slot.key);
             syncDock();

@@ -18,6 +18,7 @@
     --ti-soft: color-mix(in srgb, var(--ti-text-primary) 4%, var(--ti-bg-surface));
     --ti-selection: color-mix(in srgb, var(--ti-accent) 12%, var(--ti-bg-surface));
     --ti-danger: #af3d46;
+    --ti-warning: #805412;
     --ti-rail: #252c38;
     --ti-rail-raised: #303a49;
     --ti-rail-text: #f0f3f8;
@@ -219,6 +220,12 @@ a { color: var(--ti-accent); text-underline-offset: 3px; }
 .ttm-msg-metrics.is-live .ttm-msg-metrics-pill { border-color: color-mix(in srgb, var(--ti-accent) 34%, var(--ti-border)); background: color-mix(in srgb, var(--ti-accent) 7%, var(--ti-bg-surface)); }
 .ttm-msg-metric-item { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .ttm-msg-metric-item svg { opacity: .78; flex-shrink: 0; }
+.ttm-msg-metrics details { max-width:100%; min-width:0; text-align:end; }
+.ttm-msg-metrics summary {cursor:pointer;white-space:nowrap;list-style:none}
+.ttm-msg-metrics summary::-webkit-details-marker{display:none}
+.ttm-cache-rate[data-high=true]{color:var(--ti-state-enabled)}
+.ttm-metric-details{font-variant-numeric:tabular-nums;font-size:12px;padding:8px 10px;margin:4px 0 0;background:var(--ti-soft);color:var(--ti-text-primary);border:1px solid var(--ti-border);border-radius:8px}
+.ttm-metric-details div{display:flex;justify-content:space-between;align-items:baseline;gap:8px}.ttm-metric-details dt{color:var(--ti-text-muted)}.ttm-metric-details dd{margin:0;overflow-wrap:anywhere}
 .ttm-msg-metric-sep { width: 3px; height: 3px; border-radius: 50%; background: color-mix(in srgb, var(--ti-text-muted) 50%, transparent); flex-shrink: 0; }
 .ttm-msg-metric-live-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--ti-accent); animation: ttm-metric-pulse 1.3s ease-in-out infinite alternate; flex-shrink: 0; }
 @keyframes ttm-metric-pulse { from { opacity: .4; transform: scale(.85); } to { opacity: 1; transform: scale(1); } }
@@ -532,7 +539,7 @@ a { color: var(--ti-accent); text-underline-offset: 3px; }
 .ttm-quick-reply-item > button { width: 100%; justify-content: flex-start; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .ttm-quick-reply-item details { padding-left: 12px; }
 .ttm-quick-reply-item summary { font-size: 12px; cursor: pointer; }
-:root[data-color-scheme=dark] { --ti-danger: #ee939c; }
+:root[data-color-scheme=dark] { --ti-danger: #ee939c; --ti-warning: #eac080; }
 :root[data-color-scheme=dark] { --ti-state-enabled: #8bd1ac; --ti-state-disabled: #efa1a8; }
 :root[data-color-scheme=dark] .ttm-btn-danger { color: #141b26; }
 

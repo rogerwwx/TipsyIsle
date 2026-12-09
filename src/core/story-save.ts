@@ -185,7 +185,7 @@ export function restoreStoryResources(source: ArchivedChat, sourceCard: Normaliz
         messages: source.messages.map((node): ChatMessageNode => ({ ...node, id: ids.get(node.id)!, messageId: ids.get(node.id),
             parentId: node.parentId ? ids.get(node.parentId)! : null, parentSwipeId: node.parentSwipeId && swipes.get(node.parentSwipeId),
             swipeIds: node.swipes.map((_, i) => swipes.get(swipeId(node, i))!), branchOrigin: node.branchOrigin && origins.get(node.branchOrigin),
-            storySummaries: node.storySummaries && remap(node.storySummaries, swipes), branchStates: points(node.branchStates), branchBases: points(node.branchBases),
+            volumes: undefined, ledgerEntries: undefined, sceneArcs: undefined, storySummaries: node.storySummaries && remap(node.storySummaries, swipes), branchStates: points(node.branchStates), branchBases: points(node.branchBases),
             extra: mapExtra(node.extra), nativePluginReplies: node.nativePluginReplies&&remap(node.nativePluginReplies,swipes), nativePluginOpeningRoutes: node.nativePluginOpeningRoutes&&remap(node.nativePluginOpeningRoutes,swipes), nativeRouteAnchors: undefined })),
         continuation: transformContinuation(source.continuation!), worldbookName: source.worldbookName ? root.name(source.worldbookName) : null,
         timedStates: root.timed(source.timedStates), templateActivations: root.activations(source.templateActivations) };

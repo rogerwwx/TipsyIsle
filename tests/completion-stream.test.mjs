@@ -38,6 +38,35 @@ test('SSE retains final unterminated event and split UTF-8 reasoning', async (t)
   assert.deepEqual(tokens, [['你好', '思考']]);
 });
 
+for (const [label, raw, expected] of [
+  ['OpenAI', {prompt_tokens:100, prompt_tokens_details:{cached_tokens:92}}, {promptTokens:100, cachedTokens:92}],
+  ['DeepSeek', {prompt_cache_hit_tokens:0, prompt_cache_miss_tokens:15}, {promptTokens:15, cachedTokens:0, cacheWriteTokens:15}],
+  ['missing cache', {prompt_tokens:100}, {promptTokens:100}],
+]) test(`usage-only final SSE chunk: ${label}`, async t => {
+  const {result, sentBody} = await request(t, sse('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+    `data: ${JSON.stringify({choices:[], usage:{...raw, completion_tokens:3}})}\n\ndata: [DONE]\n\n`));
+  assert.deepEqual(sentBody.stream_options, {include_usage:true});
+  assert.deepEqual(result.usage, {...expected, outputTokens:3});
+});
+
+test('only an unsupported stream_options 400 retries, then remembers this model', async t => {
+  const bodies = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url === '/api/tipsy-isle/health') return new Response(null, {status:404});
+    const body = JSON.parse(init.body);
+    bodies.push(body);
+    if (body.model === 'bad-temperature') return Response.json({error:{message:'Unsupported temperature'}}, {status:400});
+    if (body.stream_options) return Response.json({error:{message:'Unknown parameter: stream_options'}}, {status:400});
+    return Response.json({choices:[{message:{content:'ok'}}]});
+  });
+  const send = (model, stream = true) => streamLlmCompletion({source:'openai', baseUrl:'https://old.invalid/v1', apiKey:'', model, messages:[], parameters:{}, stream, onToken() {}});
+  assert.equal((await send('old')).content, 'ok');
+  assert.equal((await send('old')).content, 'ok');
+  await assert.rejects(send('bad-temperature'), /400.*temperature/);
+  await send('non-stream', false);
+  assert.deepEqual(bodies.map(body => !!body.stream_options), [true, false, false, true, false]);
+});
+
 test('SSE joins multiline data and handles CRLF split across chunks', async (t) => {
   const { result } = await request(t, sse(': keepalive\r', '\ndata: {"choices":\r',
     '\ndata: [{"delta":{"content":"hello"}}]}\r', '\n\r', '\ndata: [DONE]\r\n\r\n'));
@@ -52,6 +81,26 @@ test('SSE stops reading and cancels at DONE', async (t) => {
   const { result } = await request(t, response);
   assert.equal(result.content, 'ok');
   assert.equal(cancelled, true);
+});
+
+test('Android EOF without a terminal packet preserves decoded tokens but rejects the turn', async t => {
+  const received = [];
+  const response = sse('data: {"choices":[{"delta":{"content":"已收到正文"}}]}\n\n', 'data: {"choices":');
+  response.headers.set('x-tipsy-buffered-stream', '1');
+  await assert.rejects(request(t, response, {onToken: text => received.push(text)}), /传输中断/);
+  assert.deepEqual(received, ['已收到正文']);
+});
+
+test('Android accepts a provider finish reason without a redundant DONE sentinel', async t => {
+  const response = sse('data: {"choices":[{"delta":{"content":"完成"},"finish_reason":"stop"}]}\n\n');
+  response.headers.set('x-tipsy-buffered-stream', '1');
+  assert.equal((await request(t, response)).result.content, '完成');
+});
+
+test('Android rejects clean EOF on a boundary between deltas as an interrupted stream', async t => {
+  const response = sse('data: {"choices":[{"delta":{"content":"半段"}}]}\n\n');
+  response.headers.set('x-tipsy-buffered-stream', '1');
+  await assert.rejects(request(t, response), /未自动重试/);
 });
 
 test('SSE reports upstream errors even after partial output', async (t) => {

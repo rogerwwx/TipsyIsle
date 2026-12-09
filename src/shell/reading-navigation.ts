@@ -33,6 +33,7 @@ export function resolveReplyJumpMode({
 }
 
 export interface ReadingNavigationProps {
+    jumpTarget?:string;
     replyId?: string;
     jumpRequest: number;
     jumpMode?: Exclude<ReplyJumpMode, 'none'>;

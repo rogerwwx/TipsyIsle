@@ -5,9 +5,9 @@ import { callVm } from './vm-client';
 import { vmLimits } from './vm-protocol';
 import { PluginApiError } from './errors';
 
-export async function runProfileHook<Hook extends 'personaImage'|'indexReferences'>(plugin:InstalledPlugin, hook:Hook, input:Parameters<NonNullable<PluginDefinition[Hook]>>[0], signal?:AbortSignal):Promise<unknown> {
+export async function runProfileHook<Hook extends 'personaImage'|'indexReferences'|'mediaLabels'>(plugin:InstalledPlugin, hook:Hook, input:Parameters<NonNullable<PluginDefinition[Hook]>>[0], signal?:AbortSignal):Promise<unknown> {
     assertPluginActive(plugin);
-    const declared = hook === 'personaImage' ? plugin.manifest.personaImage : plugin.manifest.referenceIndex;
+    const declared = hook === 'mediaLabels'?plugin.manifest.mediaLabels:hook === 'personaImage' ? plugin.manifest.personaImage : plugin.manifest.referenceIndex;
     if (!declared) {
         if (legacyProfile(plugin)) throw Error('请更新浮光插件后再绑定参考图或重建索引；已有记录仍可查看。');
         throw Error('插件未声明此扩展');

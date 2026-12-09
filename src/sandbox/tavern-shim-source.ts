@@ -19,6 +19,7 @@ import { authorDocument } from '../compatibility/author-document';
 import { observeReadingActivity } from '../shell/reading-navigation';
 import { findSandboxParagraphAnchor, installSandboxMediaBridge } from './sandbox-media-shim';
 import { createPhotoStack, photoGroups } from '../plugins/native/photo-stack';
+import { filmMenuSvg,filmMenuCss } from '../plugins/native/film-menu';
 
 export function buildSandboxSrcDoc(
     first: string | SandboxDocContext,
@@ -193,7 +194,7 @@ ${authorBrowserRuntime}
     }, '*'),
     (key, action) => callRpc('sandbox.mediaAction', { key, action }),
     () => reportHeight(Math.max(document.documentElement.scrollHeight, document.body ? document.body.scrollHeight : 0)),
-    (${createPhotoStack.toString()}), (${photoGroups.toString()})
+    (${createPhotoStack.toString()}), (${photoGroups.toString()}), ${JSON.stringify(filmMenuSvg)}, ${JSON.stringify(filmMenuCss)}
   );
 
   window.addEventListener('DOMContentLoaded', () => {

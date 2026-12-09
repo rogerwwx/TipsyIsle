@@ -39,9 +39,11 @@ export function flushDiagnostics(): void {
     } catch { diagnosticsStore.setState({ storageFailed: true }); }
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('pagehide', flushDiagnostics);
-    document.addEventListener('visibilitychange', () => { if (document.hidden) flushDiagnostics(); });
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        document.addEventListener('visibilitychange', () => { if (document.hidden) flushDiagnostics(); });
+    }
 }
 
 export function clearDiagnostics(): boolean {
