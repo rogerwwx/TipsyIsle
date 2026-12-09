@@ -3045,7 +3045,7 @@ function renderMessages(previous?: CompatSnapshot) {
         }
         if (old && old.rawSig === rawSig && old.swipe === node.activeSwipeIndex && old.incomplete === incomplete && old.identity === identity && old.avatar === avatar && old.inRenderWindow === inRenderWindow) continue;
         const buildHeader = (targetEl: HTMLElement) => {
-            const currentNode = () => snapshot.messages[index]?.id === node.id ? snapshot.messages[index] : snapshot.messages.find(message => message.id === node.id);
+            const currentNode = () => snapshot.messages[node.floor]?.id === node.id ? snapshot.messages[node.floor] : snapshot.messages.find(message => message.id === node.id);
             const header = document.createElement('header');
             const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
             const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = speakerName.slice(0, 1);
