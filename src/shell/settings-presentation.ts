@@ -48,7 +48,7 @@ export const settingsFieldLabels: Record<string, Partial<SchemaFieldDescriptor>>
     'sampler.reasoning_effort': help('模型推理强度', '只对支持此参数的模型生效。较高强度可能增加等待时间和 Token 消耗。'),
     'sampler.prompt_post_processing': help('提示词后处理', '对应酒馆的 Prompt Post-Processing。依赖 Semi-strict / Strict / Single 的破限预设，建议保持「跟随预设」或按预设说明手动指定。'),
     'sampler.use_sysprompt': help('原厂 System 提示词通道', '仅影响 Gemini / Claude 原厂协议。开启时只把开头连续 system 放入顶层 system，文末 @depth 0 等中间 system 会留在原位转为 user；关闭时全部转为 user。'),
-    'helper.render_depth': help('互动页面预加载楼数', '设为 0 时自动选择预加载楼数。翻阅旧消息时，互动页面会随滚动加载。'),
+    'helper.render_depth': help('互动页面渲染深度', '设为 0 时自动渲染最新 5 楼（含开场页）。超出深度的旧楼层仅按需渲染正文，互动界面折叠待点击展开，滚出屏幕后自动卸载释放内存。'),
     'sandbox.enable_html_frames': help('显示作者互动页面', '呈现故事自带的 HTML 封面、状态栏和按钮。关闭后这些互动内容将无法显示。'),
     'lorebook.scan_depth': help('世界书扫描消息数', '默认读取最近多少条消息来匹配世界书关键词；故事和条目自身的配置也会参与。'),
     'lorebook.max_recursion_steps': help('世界书递归触发层数', '已激活条目还可以触发其他条目；此值限制递归层数。通常按作者或预设要求设置。'),

@@ -5,7 +5,7 @@ import { openMessagePluginPicker } from '../plugins/native/PluginCommands';
 import { readNativeAfterScan } from '../plugins/native/generation-stages';
 import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../core/generation-defaults';
 import { copyTextToClipboard } from '../core/clipboard';
-import { helperRenderDepth } from './render-settings';
+import { helperRenderDepth, preloadsMessageHtml } from './render-settings';
 import { installCompatibilityHost, syncCompatibilityFrame, publishCompatibilityGenerationProgress, commandCompatibilityRuntime } from './runtime-client';
 import { analyzeMvuReply } from './mvu-extra-analysis';
 import { prepareTokenCounter, type TokenizerSelection } from '../pipeline/token-counter';
@@ -114,22 +114,40 @@ function snapshot(): CompatSnapshot {
             .flatMap(rule => [rule.minDepth ?? 0, rule.maxDepth != null && rule.maxDepth >= 0 ? rule.maxDepth + 1 : 0])
             .filter(depth => depth > 0))].sort((left, right) => left - right);
     }
+    const renderDepth = helperRenderDepth(settings['helper.render_depth']);
     const messages = activeMessages.map(node => {
         const content = routeContent(node, state.chatMetadata);
         const routeCount = routesAt(state.messages, node.id).length;
         const depth = activeMessages.length - 1 - node.floor;
         const boundary = depthBoundaries.findIndex(value => value > depth);
-        const dependencies = [routeCount, variableState.global, variableState.preset[state.activePresetId], variableState.character[card.id], variableState.chat[state.activeChatId], variableState.message[node.id],
-            card, preset, globalRules, variableState.extension.EjsTemplate, books, state.userName, state.activeChatId, boundary, state.templateRenderRevision,
-            !!node.extra?.tipsy_generation_incomplete && (state.isGenerating || state.helperGenerationCount > 0),
-            !node.content.trim() && !!state.streamingReasoning, state.nativeToolPreview?.id === node.id ? state.nativeToolPreview : undefined, content];
+        const isIncompleteLive = !!node.extra?.tipsy_generation_incomplete && (state.isGenerating || state.helperGenerationCount > 0);
+        const isThinking = !node.content.trim() && !!state.streamingReasoning;
+        const nativePreview = state.nativeToolPreview?.id === node.id ? state.nativeToolPreview : undefined;
+        const shouldPreformat = preloadsMessageHtml(node.floor, activeMessages.length, renderDepth)
+            || isIncompleteLive || !!node.extra?.tipsy_generation_incomplete || Boolean(nativePreview);
+        const messageVariables = variableState.message[node.id];
+        const dependencies = shouldPreformat
+            ? [true, routeCount, variableState.global, variableState.preset[state.activePresetId], variableState.character[card.id], variableState.chat[state.activeChatId], messageVariables,
+                card, preset, globalRules, variableState.extension.EjsTemplate, books, state.userName, state.activeChatId, boundary, state.templateRenderRevision,
+                isIncompleteLive, isThinking, nativePreview, content]
+            : [false, routeCount, messageVariables, content];
         const old = messageCache.get(node.id);
-        if (old?.node === node && old.dependencies.every((value, i) => value === dependencies[i])) return old.value;
-        const formatted = formatMessageForDisplay(node);
-        const templatePending = isMessageTemplatePending(node);
-        const streamPreview = getMessageStreamPreview(node);
+        if (old?.node === node && old.dependencies.length === dependencies.length && old.dependencies.every((value, i) => value === dependencies[i])) return old.value;
+        const formatted = shouldPreformat ? formatMessageForDisplay(node) : undefined;
+        const templatePending = shouldPreformat ? isMessageTemplatePending(node) : false;
+        const streamPreview = shouldPreformat ? getMessageStreamPreview(node) : undefined;
         const { branchStates, branchBases, nativePluginReplies, nativePluginOpeningRoutes, ...publicNode } = node;
-        const value = { ...publicNode, content, routeCount, formatted, templatePending, streamPreview, streamStatus: streamPreview?.status, componentTargets: streamPreview ? undefined : getMessageComponentTargets(node), variables: readScopedVariables('message', { ...ctx, messageId: node.id }) };
+        const value = {
+            ...publicNode,
+            content,
+            routeCount,
+            ...(formatted !== undefined ? { formatted } : {}),
+            templatePending,
+            streamPreview,
+            streamStatus: streamPreview?.status,
+            componentTargets: shouldPreformat && !streamPreview ? getMessageComponentTargets(node) : undefined,
+            variables: readScopedVariables('message', { ...ctx, messageId: node.id }),
+        };
         messageCache.set(node.id, { node, dependencies, value });
         return value;
     });
@@ -156,7 +174,7 @@ function snapshot(): CompatSnapshot {
         modelSettings: { source: String(settings['api.chat_completion_source'] ?? 'openai'), model: String(settings['api.model'] ?? ''), stream: settings['api.stream'] !== false,
             maxContext: Number(settings['sampler.context_max_tokens'] ?? preset.maxContextTokens ?? DEFAULT_CONTEXT_TOKENS), maxResponse: Number(settings['sampler.max_tokens'] ?? preset.maxResponseTokens ?? DEFAULT_RESPONSE_TOKENS) },
         mvuExtraAnalysisActive: state.mvuExtraAnalysisActive,
-        helperRenderDepth: helperRenderDepth(settings['helper.render_depth']),
+        helperRenderDepth: renderDepth,
         mvuSettings: { updateChat: mvu['mvu.update_chat'] === true, sendasAssistant: mvu['mvu.sendas_assistant'] === true,
             notifyLoading: mvu['mvu.notify_loading'] !== false, notifyInitialized: mvu['mvu.notify_initialized'] !== false, notifyError: mvu['mvu.notify_error'] === true },
         extensions: extensionCatalog(),

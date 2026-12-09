@@ -26,7 +26,7 @@ export interface CompatSnapshot {
     mvuSettings: { updateChat: boolean; sendasAssistant: boolean; notifyLoading: boolean; notifyInitialized: boolean; notifyError: boolean };
     extensions: import('./extensions').ExtensionCatalog;
     assembledMessages: import('../types').AssembledChatMessage[];
-    messages: Array<ChatMessageNode & { routeCount?: number; formatted: string; templatePending?: boolean; streamStatus?: string; streamPreview?: import('../pipeline/streaming-message').MessageStreamPreview; componentTargets?: Array<{ key: string; selector: string }>; variables: Record<string, unknown> }>;
+    messages: Array<ChatMessageNode & { routeCount?: number; formatted?: string; templatePending?: boolean; streamStatus?: string; streamPreview?: import('../pipeline/streaming-message').MessageStreamPreview; componentTargets?: Array<{ key: string; selector: string }>; variables: Record<string, unknown> }>;
     scopes: Record<VariableScopeLevel, Record<string, unknown>>;
     worldbooks: NormalizedLorebook[];
     worldbookBindings: WorldbookBindingsSnapshot;

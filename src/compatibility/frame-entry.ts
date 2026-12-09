@@ -1,4 +1,6 @@
 import { preloadsMessageHtml } from './render-settings';
+import { contentHash } from '../pipeline/content-hash';
+import { createAvatarUrlCache } from './avatar-cache';
 import { storySpeakerName } from '../core/story-identity';
 import { formatApproxTokens, formatReplyDuration, readMessageMetrics } from '../pipeline/message-metrics';
 import { appendRuntimeDiagnostic } from './runtime-diagnostics';
@@ -463,7 +465,31 @@ function registerVariableSchema(value: z.ZodType<any>, options: { type: string }
     if (!['global', 'preset', 'character', 'chat', 'message'].includes(options?.type) || !value || typeof value.parseAsync !== 'function') throw new Error('变量管理器结构需要有效作用域和 Zod Schema');
     variableSchemas.set(options.type, { schema: value, owner });
 }
-const rows = new Map<string, { element: HTMLElement; content: string; swipe: number; incomplete: boolean; identity: string; avatar?: string }>();
+type MessageRowState = {
+    element: HTMLElement;
+    body: HTMLElement;
+    rawSig: string;
+    renderedSig?: string;
+    swipe: number;
+    incomplete: boolean;
+    identity: string;
+    avatar?: string;
+    inRenderWindow: boolean;
+    hydrated: boolean;
+    measuredHeight?: number;
+};
+const rows = new Map<string, MessageRowState>();
+const rowIds = new WeakMap<Element, string>();
+let snapshotMessageById = new Map<string, CompatSnapshot['messages'][number]>();
+const avatarUrls = createAvatarUrlCache();
+window.addEventListener('pagehide', () => avatarUrls.clear());
+function textSignature(text: string | undefined): string {
+    if (!text) return '0:0';
+    return `${text.length}:${contentHash(text).toString(36)}`;
+}
+function estimateRowHeight(rawLength: number): number {
+    return Math.max(72, Math.min(2400, Math.ceil(rawLength / 44) * 24 + 48));
+}
 let currentFilmToken = '';
 const films = createFilmSurface({
     row: id => rows.get(id)?.element,
@@ -987,6 +1013,13 @@ function applySnapshot(next: CompatSnapshot) {
         pendingVariableWrites.clear();
     }
     snapshot = next;
+    snapshotMessageById = new Map(next.messages.map(m => [m.id, m]));
+    if (routeChanged) {
+        avatarUrls.prune([
+            next.assetCatalog.characters.find(card => card.id === next.character.id)?.image,
+            next.personas.find(item => item.avatar_id === next.activePersonaId)?.image,
+        ]);
+    }
     syncNativePresetState(next);
     composerSendProxy.disabled = next.generating;
     if (!previous || previous.extensionVariables !== next.extensionVariables) {
@@ -1213,27 +1246,39 @@ function resolveRenderedMessageContent(node: CompatSnapshot['messages'][number],
     const role: 'assistant' | 'user' | 'system' = node.role === 'user' ? 'user' : node.isHidden ? 'system' : 'assistant';
     const raw = typeof overrideMes === 'string' ? overrideMes : (chat[node.floor]?.mes ?? node.content);
     const hookContext = { messageId: node.floor, isSystem: Boolean(node.isHidden), isUser: node.role === 'user' };
-    let base = node.formatted;
+    let base: string;
     if (typeof overrideMes === 'string' && overrideMes !== node.content) {
         const before = hasFormatterStage('beforeRegex') ? runFormatterStage('beforeRegex', raw, hookContext) : raw;
         base = displayedSource(before, node.floor, role);
-    } else if (hasFormatterStage('beforeRegex')) {
-        const before = runFormatterStage('beforeRegex', raw, hookContext);
-        if (before !== raw) base = displayedSource(before, node.floor, role);
+    } else if (typeof node.formatted === 'string') {
+        base = node.formatted;
+        if (hasFormatterStage('beforeRegex')) {
+            const before = runFormatterStage('beforeRegex', raw, hookContext);
+            if (before !== raw) base = displayedSource(before, node.floor, role);
+        }
+    } else {
+        const before = hasFormatterStage('beforeRegex') ? runFormatterStage('beforeRegex', raw, hookContext) : raw;
+        base = displayedSource(before, node.floor, role);
     }
     return hasFormatterStage('afterRegex') ? runFormatterStage('afterRegex', base, hookContext) : base;
 }
 function repaintMessageBlock(floor: number, overrideMes?: string) {
     const node = snapshot?.messages[floor];
     const row = node ? rows.get(node.id) : undefined;
-    const rowEl = (row?.element.querySelector('.mes_text') ?? document.querySelector(`.mes[mesid="${floor}"] .mes_text`)) as HTMLElement | null;
+    const rowEl = (row?.body ?? document.querySelector(`.mes[mesid="${floor}"] .mes_text`)) as HTMLElement | null;
     if (!node || !rowEl || node.streamPreview || node.templatePending) return;
+    if (row && !row.hydrated && !row.inRenderWindow && overrideMes === undefined) {
+        row.renderedSig = undefined;
+        return;
+    }
     const nextContent = resolveRenderedMessageContent(node, overrideMes);
+    const nextSig = textSignature(nextContent);
     const incomplete = !!node.extra?.tipsy_generation_incomplete || !!node.templatePending;
-    if (row && row.content === nextContent && rowEl.childNodes.length > 0 && !hasFormatterStage('afterMarkdown')) return;
+    if (row && row.hydrated && row.renderedSig === nextSig && rowEl.childNodes.length > 0 && !hasFormatterStage('afterMarkdown')) return;
     const restore = preserveReadingAnchor(rowEl);
+    rowEl.classList.remove('compat-dehydrated');
     reconcileMessageBody(rowEl, node, nextContent, incomplete, snapshot.messages.length);
-    if (row) { row.content = nextContent; row.incomplete = incomplete; }
+    if (row) { row.hydrated = true; row.renderedSig = nextSig; row.incomplete = incomplete; }
     films.sync();
     restore();
     scheduleReadingPosition();
@@ -2695,17 +2740,85 @@ async function loadScripts(scripts: CardScript[], bindingToken: string): Promise
 }
 const streamViews = new WeakMap<HTMLElement, StreamingView>();
 const authorLoaders = new WeakMap<HTMLIFrameElement, () => void>();
-const deferredAuthorPages = new Map<Element, () => void>();
-const authorPageObserver = new IntersectionObserver(entries => {
-    if (!showMessages || !window.innerHeight) return;
-    for (const entry of entries) if (entry.isIntersecting) loadDeferredAuthorPage(entry.target);
-}, { root: document, rootMargin: '100% 0px' });
-function loadDeferredAuthorPage(slot: Element) {
-    const load = deferredAuthorPages.get(slot);
-    authorPageObserver.unobserve(slot);
-    deferredAuthorPages.delete(slot);
-    if (slot.isConnected) load?.();
+function isElementNearViewport(el: Element, marginScreens = 1.4): boolean {
+    const vh = window.innerHeight || 0;
+    if (!vh) return false;
+    const rect = el.getBoundingClientRect();
+    const pad = vh * marginScreens;
+    return rect.bottom >= -pad && rect.top <= vh + pad;
 }
+function dehydrateRow(row: MessageRowState, rawLength: number) {
+    if (!row.hydrated || streamViews.has(row.element)) return;
+    const measured = row.body.offsetHeight;
+    const estimate = measured > 0 ? measured : (row.measuredHeight ?? estimateRowHeight(rawLength));
+    row.measuredHeight = estimate;
+    disposeRowBody(row.body);
+    row.body.replaceChildren();
+    row.body.classList.add('compat-defer-paint', 'compat-dehydrated');
+    row.body.style.setProperty('--compat-row-estimate', `${Math.max(72, Math.ceil(estimate))}px`);
+    row.hydrated = false;
+    row.renderedSig = undefined;
+}
+function hydrateRow(row: MessageRowState, node: CompatSnapshot['messages'][number]) {
+    if (!row.element.isConnected || streamViews.has(row.element)) return;
+    const content = resolveRenderedMessageContent(node);
+    const renderedSig = textSignature(content);
+    const incomplete = !!node.extra?.tipsy_generation_incomplete || !!node.templatePending;
+    if (row.hydrated && row.renderedSig === renderedSig && row.incomplete === incomplete) return;
+    const restore = row.element.getBoundingClientRect().top < 0 ? preserveReadingAnchor(row.element) : undefined;
+    row.body.classList.remove('compat-dehydrated');
+    reconcileMessageBody(row.body, node, content, incomplete, snapshot.messages.length);
+    row.hydrated = true;
+    row.renderedSig = renderedSig;
+    row.incomplete = incomplete;
+    restore?.();
+    films.sync();
+    scheduleReadingPosition();
+}
+function mountAuthorBlock(block: { type: 'html' | 'mixed'; content: string }, node: CompatSnapshot['messages'][number]): HTMLElement {
+    const frame = createChild(block.type === 'mixed' ? renderMixedMessage(block.content) : block.content, node.floor, undefined, node.componentTargets);
+    frame.dataset.blockType = block.type;
+    const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => films.schedule());
+    authorLoaders.set(frame, loader.dispose);
+    loader.wrapper.dataset.blockType = block.type;
+    return loader.wrapper;
+}
+function expandCollapsedAuthorBlock(slot: HTMLElement, messageId: string, blockIndex: number) {
+    if (!slot.isConnected) return;
+    const node = snapshotMessageById.get(messageId);
+    const row = rows.get(messageId);
+    if (!node || !row) return;
+    const content = resolveRenderedMessageContent(node);
+    const extracted = extractHtmlSandboxBlocks(content);
+    const block = extracted[blockIndex];
+    if (!block || block.type === 'markdown') return;
+    const mounted = mountAuthorBlock(block, node);
+    const entries = bodyBlockEntries.get(row.body);
+    if (entries?.[blockIndex]?.element === slot) {
+        entries[blockIndex].element = mounted;
+        entries[blockIndex].isDeferred = false;
+    }
+    const restore = preserveReadingAnchor(slot);
+    slot.replaceWith(mounted);
+    restore();
+    films.sync();
+    scheduleReadingPosition();
+}
+const historyRowObserver = new IntersectionObserver(entries => {
+    if (!showMessages || !window.innerHeight || !snapshot) return;
+    for (const entry of entries) {
+        const id = rowIds.get(entry.target);
+        if (!id) continue;
+        const row = rows.get(id);
+        const node = snapshotMessageById.get(id);
+        if (!row || !node) continue;
+        if (entry.isIntersecting) {
+            if (!row.hydrated) hydrateRow(row, node);
+        } else if (!row.inRenderWindow && row.hydrated) {
+            dehydrateRow(row, node.content.length);
+        }
+    }
+}, { root: document, rootMargin: '140% 0px' });
 const messageActionUpdates = new WeakMap<HTMLElement, () => void>();
 const messageFrames = new Map<string, HTMLIFrameElement>();
 const pendingFrameSizes = new Map<HTMLIFrameElement, number>();
@@ -2733,6 +2846,7 @@ function renderMessages(previous?: CompatSnapshot) {
     const restoreAnchors: Array<() => void> = [];
     const characterAvatar = snapshot.assetCatalog.characters.find(card => card.id === snapshot.character.id)?.image;
     const userAvatar = snapshot.personas.find(item => item.avatar_id === snapshot.activePersonaId)?.image;
+    avatarUrls.prune([characterAvatar, userAvatar]);
     const messages = snapshot.messages;
     const prior = previous?.messages;
     const samePrefix = !!prior && rows.size === prior.length && prior.length <= messages.length && prior.every((node, index) => node.id === messages[index].id);
@@ -2747,33 +2861,40 @@ function renderMessages(previous?: CompatSnapshot) {
         if (node.role === 'assistant') canRetry = node.floor > 0;
         const oldNode = samePrefix ? prior[index] : undefined;
         const oldRow = rows.get(node.id);
+        const inRenderWindow = preloadsMessageHtml(node.floor, messages.length, snapshot.helperRenderDepth);
         if (oldRow && oldNode !== node) {
             oldRow.element.dataset.readingSwipe = readingSwipeId(node);
             syncRowMetrics(oldRow.element, node);
         }
         const openingSelector = node.floor === 0 && messages.length === 1 && node.swipes.length > 1;
-        if (oldNode === node && oldRow && canRetry === oldRow.element.hasAttribute('data-can-retry') &&
+        if (oldNode === node && oldRow && oldRow.inRenderWindow === inRenderWindow && canRetry === oldRow.element.hasAttribute('data-can-retry') &&
             (index !== 0 || (prior!.length === 1) === (messages.length === 1))) continue;
-        const content = resolveRenderedMessageContent(node);
         const incomplete = !!node.extra?.tipsy_generation_incomplete || !!node.templatePending;
         const avatar = node.role === 'assistant' ? characterAvatar : node.role === 'user' ? userAvatar : undefined;
         const speakerName = node.role === 'user' ? snapshot.userName : node.role === 'assistant' ? storySpeakerName(node.speakerName, snapshot.character.name) : node.speakerName;
         const identity = JSON.stringify([speakerName, node.role, node.isHidden, node.floor, node.swipes.length, node.routeCount, node.streamStatus, openingSelector, canRetry]);
+        const rawSig = textSignature(typeof node.formatted === 'string' ? node.formatted : node.content);
         const old = oldRow;
         if (old && node.streamPreview && streamViews.has(old.element) && old.swipe === node.activeSwipeIndex && old.avatar === avatar) {
             streamViews.get(old.element)!.update(node.streamPreview, true);
             syncRowMetrics(old.element, node);
-            old.content = content; old.identity = identity; old.incomplete = incomplete;
+            old.rawSig = rawSig; old.identity = identity; old.incomplete = incomplete; old.inRenderWindow = inRenderWindow;
             continue;
         }
-        if (old?.content === content && old.swipe === node.activeSwipeIndex && old.incomplete === incomplete && old.identity === identity && old.avatar === avatar) continue;
+        if (old && old.rawSig === rawSig && old.swipe === node.activeSwipeIndex && old.incomplete === incomplete && old.identity === identity && old.avatar === avatar && old.inRenderWindow === inRenderWindow) continue;
         const buildHeader = (targetEl: HTMLElement) => {
             const header = document.createElement('header');
             const speaker = document.createElement('div'); speaker.className = 'compat-message-identity';
             const portrait = document.createElement('span'); portrait.className = 'compat-message-avatar'; portrait.setAttribute('aria-hidden', 'true'); portrait.textContent = speakerName.slice(0, 1);
             if (avatar && avatar !== 'default.png') {
-                const image = document.createElement('img'); image.src = avatar; image.alt = '';
-                image.onerror = () => image.remove(); portrait.append(image);
+                const image = document.createElement('img');
+                image.loading = 'lazy';
+                image.decoding = 'async';
+                image.alt = '';
+                const resolved = avatarUrls.resolve(avatar, nextUrl => { if (image.isConnected) image.src = nextUrl; });
+                if (resolved) image.src = resolved;
+                image.onerror = () => image.remove();
+                portrait.append(image);
             }
             const name = document.createElement('strong'); name.textContent = speakerName;
             const floorLabel = document.createElement('small'); floorLabel.textContent = `#${node.floor}`;
@@ -2844,16 +2965,33 @@ function renderMessages(previous?: CompatSnapshot) {
                 old.element.toggleAttribute('data-can-retry', canRetry);
                 old.element.querySelector(':scope > header')?.replaceWith(buildHeader(old.element));
             }
-            if (old.content !== content || old.incomplete !== incomplete) {
-                const bodyEl = old.element.querySelector<HTMLElement>(':scope > .mes_text');
-                if (bodyEl) {
-                    const restore = bodyEl.getBoundingClientRect().top < 0 ? preserveReadingAnchor(bodyEl) : undefined;
-                    reconcileMessageBody(bodyEl, node, content, incomplete, messages.length);
+            const windowChanged = old.inRenderWindow !== inRenderWindow;
+            old.inRenderWindow = inRenderWindow;
+            if (!inRenderWindow) {
+                if (old.hydrated && !isElementNearViewport(old.element, 1.4)) {
+                    dehydrateRow(old, node.content.length);
+                } else if (old.hydrated && (old.rawSig !== rawSig || old.incomplete !== incomplete || windowChanged)) {
+                    const nextContent = resolveRenderedMessageContent(node);
+                    const nextSig = textSignature(nextContent);
+                    const restore = old.body.getBoundingClientRect().top < 0 ? preserveReadingAnchor(old.body) : undefined;
+                    reconcileMessageBody(old.body, node, nextContent, incomplete, messages.length);
                     if (restore) restoreAnchors.push(restore);
+                    old.renderedSig = nextSig;
+                }
+            } else if (!old.hydrated || old.rawSig !== rawSig || old.incomplete !== incomplete || windowChanged) {
+                const nextContent = resolveRenderedMessageContent(node);
+                const nextSig = textSignature(nextContent);
+                if (!old.hydrated || old.renderedSig !== nextSig || old.incomplete !== incomplete || windowChanged) {
+                    const restore = old.body.getBoundingClientRect().top < 0 ? preserveReadingAnchor(old.body) : undefined;
+                    old.body.classList.remove('compat-dehydrated');
+                    reconcileMessageBody(old.body, node, nextContent, incomplete, messages.length);
+                    if (restore) restoreAnchors.push(restore);
+                    old.hydrated = true;
+                    old.renderedSig = nextSig;
                 }
             }
             syncRowMetrics(old.element, node);
-            old.content = content; old.identity = identity; old.incomplete = incomplete; old.avatar = avatar;
+            old.rawSig = rawSig; old.identity = identity; old.incomplete = incomplete; old.avatar = avatar;
             continue;
         }
         const nextSibling = samePrefix ? old?.element.nextSibling ?? null : null;
@@ -2873,15 +3011,27 @@ function renderMessages(previous?: CompatSnapshot) {
             if (menu) { menu.open = true; toggle?.focus(); }
         });
         const body = document.createElement('div'); body.className = node.streamPreview ? 'compat-stream-body' : 'mes_text';
+        let hydrated = false;
+        let renderedSig: string | undefined;
         if (node.streamPreview) {
             body.classList.add('compat-stream-body');
             const view = new StreamingView(body, () => readingPresentation?.streamLoadingSprite ?? '');
             streamViews.set(element, view); view.update(node.streamPreview);
-        } else {
+            hydrated = true;
+        } else if (inRenderWindow) {
+            const content = resolveRenderedMessageContent(node);
             reconcileMessageBody(body, node, content, incomplete, messages.length);
+            hydrated = true;
+            renderedSig = textSignature(content);
+        } else {
+            body.classList.add('compat-defer-paint', 'compat-dehydrated');
+            body.style.setProperty('--compat-row-estimate', `${estimateRowHeight(node.content.length)}px`);
         }
-        element.append(body); syncRowMetrics(element, node); rows.set(node.id, { element, content, swipe: node.activeSwipeIndex, incomplete, identity, avatar });
+        element.append(body); syncRowMetrics(element, node);
+        rowIds.set(element, node.id);
+        rows.set(node.id, { element, body, rawSig, renderedSig, swipe: node.activeSwipeIndex, incomplete, identity, avatar, inRenderWindow, hydrated });
         if (samePrefix) root.insertBefore(element, nextSibling);
+        historyRowObserver.observe(element);
     }
     // Re-appending an existing iframe's ancestor reloads its document. Unchanged
     // snapshots must leave interactive messages and their author scripts mounted.
@@ -2906,11 +3056,12 @@ function reconcileMessageBody(
     totalMessages: number,
 ) {
     const extracted = node.streamStatus ? [] : extractHtmlSandboxBlocks(content);
+    const inRenderWindow = preloadsMessageHtml(node.floor, totalMessages, snapshot.helperRenderDepth);
     body.classList.remove('compat-defer-paint');
     body.style.removeProperty('--compat-row-estimate');
-    if (node.floor > 0 && !incomplete && !node.streamStatus && extracted.every(block => block.type === 'markdown')) {
+    if (node.floor > 0 && !incomplete && !node.streamStatus && (!inRenderWindow || extracted.every(block => block.type === 'markdown'))) {
         body.classList.add('compat-defer-paint');
-        body.style.setProperty('--compat-row-estimate', `${Math.max(72, Math.ceil(content.length / 44) * 24 + 48)}px`);
+        body.style.setProperty('--compat-row-estimate', `${estimateRowHeight(node.content.length)}px`);
     }
     if (node.templatePending) {
         disposeRowBody(body);
@@ -2965,8 +3116,8 @@ function reconcileMessageBody(
         if (oldIdx !== undefined) {
             const kept = existing[oldIdx];
             nextEntries.push(kept);
-            if (kept.isDeferred && preloadsMessageHtml(node.floor, totalMessages, snapshot.helperRenderDepth)) {
-                loadDeferredAuthorPage(kept.element);
+            if (kept.isDeferred && inRenderWindow) {
+                expandCollapsedAuthorBlock(kept.element, node.id, i);
             }
             continue;
         }
@@ -2976,32 +3127,18 @@ function reconcileMessageBody(
             prose.className = 'compat-prose message-markdown';
             const html = renderMessageMarkdown(block.content);
             prose.innerHTML = hasAfterMarkdown ? runFormatterStage('afterMarkdown', html, hookContext) : html;
+        } else if (inRenderWindow) {
+            entry.element = mountAuthorBlock(block, node);
         } else {
-            const mount = () => {
-                const frame = createChild(block.type === 'mixed' ? renderMixedMessage(block.content) : block.content, node.floor, undefined, node.componentTargets);
-                frame.dataset.blockType = block.type;
-                const loader = mountAuthorLoading(frame, node.componentTargets, () => readingPresentation?.streamLoadingSprite ?? '', () => films.schedule());
-                authorLoaders.set(frame, loader.dispose);
-                loader.wrapper.dataset.blockType = block.type;
-                return loader.wrapper;
-            };
-            if (preloadsMessageHtml(node.floor, totalMessages, snapshot.helperRenderDepth)) {
-                entry.element = mount();
-            } else {
-                const slot = document.createElement('p');
-                slot.className = 'compat-deferred-author'; slot.textContent = '正在加载互动内容…';
-                entry.element = slot;
-                entry.isDeferred = true;
-                deferredAuthorPages.set(slot, () => {
-                    const mounted = mount();
-                    entry.element = mounted;
-                    entry.isDeferred = false;
-                    const restore = preserveReadingAnchor(slot);
-                    slot.replaceWith(mounted);
-                    restore();
-                });
-                authorPageObserver.observe(slot);
-            }
+            const slot = document.createElement('button');
+            slot.type = 'button';
+            slot.className = 'compat-deferred-author';
+            slot.textContent = '互动界面（超出渲染深度，点击临时展开）';
+            const messageId = node.id;
+            const blockIndex = i;
+            slot.onclick = () => expandCollapsedAuthorBlock(slot, messageId, blockIndex);
+            entry.element = slot;
+            entry.isDeferred = true;
         }
         const refEl = nextKeptAfter[i];
         if (refEl && refEl.parentNode === body) body.insertBefore(entry.element, refEl);
@@ -3011,12 +3148,6 @@ function reconcileMessageBody(
     bodyBlockEntries.set(body, nextEntries);
 }
 function disposeElementResources(container: Element) {
-    if (container.classList.contains('compat-deferred-author')) {
-        authorPageObserver.unobserve(container); deferredAuthorPages.delete(container);
-    }
-    for (const slot of container.querySelectorAll('.compat-deferred-author')) {
-        authorPageObserver.unobserve(slot); deferredAuthorPages.delete(slot);
-    }
     const frames = container.tagName === 'IFRAME' ? [container as HTMLIFrameElement] : [...container.querySelectorAll('iframe')];
     for (const frame of frames) {
         if (frame.contentWindow) childDisposers.get(frame.contentWindow)?.();
@@ -3024,6 +3155,8 @@ function disposeElementResources(container: Element) {
         if (frame.dataset.compatChild) messageFrames.delete(frame.dataset.compatChild);
         pendingFrameSizes.delete(frame);
         children.delete(frame);
+        frame.removeAttribute('srcdoc');
+        try { frame.src = 'about:blank'; } catch {}
     }
 }
 function disposeRowBody(container: HTMLElement) {
@@ -3147,6 +3280,8 @@ function syncRowMetrics(element: HTMLElement, node: CompatSnapshot['messages'][n
 }
 
 function disposeRow(element: HTMLElement) {
+    historyRowObserver.unobserve(element);
+    rowIds.delete(element);
     liveMetricTargets.delete(element);
     refreshLiveMetricsTimer();
     streamViews.get(element)?.dispose(); streamViews.delete(element);
@@ -3393,6 +3528,10 @@ window.addEventListener('message', event => {
         }
         const row = typeof data.replyId === 'string' ? rows.get(data.replyId) : undefined;
         if (row && !row.incomplete) {
+            if (!row.hydrated) {
+                const targetNode = snapshotMessageById.get(data.replyId);
+                if (targetNode) hydrateRow(row, targetNode);
+            }
             stopRestoringBookmark();
             window.scrollTo({ top: Math.max(0, window.scrollY + row.element.getBoundingClientRect().top - 14), behavior });
             scheduleReadingPosition();
@@ -3473,15 +3612,28 @@ window.addEventListener('message', event => {
     if (data.kind === 'compat:init' && !loading) {
         loading = true; token = data.token;
         const startupToken = token;
+        let initSnapshot: CompatSnapshot | undefined = data.snapshot;
+        let initScripts: CardScript[] | undefined = data.scripts;
+        let initBookmark: unknown = data.readingBookmark;
+        const initCharacterId = initSnapshot?.character.id ?? '';
+        data.snapshot = undefined;
+        data.scripts = undefined;
         startupTask = (async () => {
             await initializeAuthorResourceCache();
             startupStage('读取角色状态');
-            prepareReadingBookmark(data.readingBookmark);
-            applySnapshot(data.snapshot); initialScripts = data.scripts;
-            await loadGallery(data.snapshot.character.id);
+            prepareReadingBookmark(initBookmark);
+            initBookmark = undefined;
+            if (initSnapshot) {
+                applySnapshot(initSnapshot);
+                initSnapshot = undefined;
+            }
+            initialScripts = initScripts ?? [];
+            const enabledScripts = initialScripts.filter(script => script.enabled);
+            initScripts = undefined;
+            await loadGallery(initCharacterId);
             startupStage('加载扩展');
             await loadInstalledExtensions();
-            await loadScripts((data.scripts as CardScript[]).filter(script => script.enabled), startupToken);
+            await loadScripts(enabledScripts, startupToken);
             if (startupToken !== token) return;
             startupStage('初始化 MVU 变量');
             await initializeAuthorVariables();
@@ -3506,6 +3658,11 @@ window.addEventListener('message', event => {
         });
         void startupEventsTask.then(() => finishStartupForSync(startupToken)).catch(error => {
             reportStartupFailure(startupToken, error);
+        }).finally(() => {
+            if (startupToken === token) {
+                startupTask = Promise.resolve();
+                startupEventsTask = Promise.resolve();
+            }
         });
         return;
     }

@@ -13,9 +13,9 @@ export interface SchemaRegistryState {
 }
 
 const BUILTIN_SAMPLER_AND_UI_SCHEMAS: SchemaFieldDescriptor[] = [
-    { id: 'helper.render_depth', title: '互动页面预加载楼数', type: 'number', defaultValue: 0,
+    { id: 'helper.render_depth', title: '互动页面渲染深度', type: 'number', defaultValue: 0,
         group: '酒馆助手 · 渲染', mobileWeight: 'essential', validation: { min: 0, step: 1 },
-        description: '从最新楼层向前计数；0 为自动。开场页面会预加载，其余楼层翻到附近时加载。' },
+        description: '从最新楼层向前计数；0 为自动（默认 5 楼）。超出深度的旧楼层不预展开变量与重型互动界面，滚出视口后自动释放内存。' },
     ...mvuFields,
     ...vectorFields,
     { id: 'sampler.tokenizer', type: 'select', defaultValue: 'auto', group: '核心采样 (Core Sampling)', title: 'Token 分词器', mobileWeight: 'advanced',

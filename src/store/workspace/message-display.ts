@@ -2,6 +2,8 @@ import { StreamProjector, createStreamPlan, type MessageStreamPreview } from '..
 import { orderedRegexScripts, regexRuleApplies } from '../../pipeline/macro-regex-engine';
 import { scopedVariableStore } from '../scoped-variable-store';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
+import { helperRenderDepth, preloadsMessageHtml } from '../../compatibility/render-settings';
+import { schemaRegistryStore } from '../../registry/schema-registry';
 import type { ChatMessageNode } from '../../types';
 import { normalizeTemplateFeatures, templateEntryEnabled } from '../../pipeline/template-features';
 import { globalRegexes } from '../global-regex-store';
@@ -86,7 +88,12 @@ export function isMessageTemplatePending(node: ChatMessageNode): boolean {
     const cached = readMessageTemplate(node.id);
     if (cached && cached.content === node.content && cached.swipe === node.activeSwipeIndex) return false;
     const features = normalizeTemplateFeatures(readExtensionVariables(scopedVariableStore.getState().extension, 'EjsTemplate'));
-    if (!features.enabled || !features.render_enabled || features.depth_limit >= 0 && getActiveChatMessages().length - 1 - node.floor > features.depth_limit) return false;
-    return getActiveChatMessages().some(message => message.content.includes('<%')) || getActiveLorebooks().some(book => book.entries.some(entry =>
+    const activeMessages = getActiveChatMessages();
+    const renderDepth = helperRenderDepth(schemaRegistryStore.getState().values['helper.render_depth']);
+    const outsideDepth = features.depth_limit >= 0
+        ? activeMessages.length - 1 - node.floor > features.depth_limit
+        : !preloadsMessageHtml(node.floor, activeMessages.length, renderDepth);
+    if (!features.enabled || !features.render_enabled || outsideDepth) return false;
+    return activeMessages.some(message => message.content.includes('<%')) || getActiveLorebooks().some(book => book.entries.some(entry =>
         templateEntryEnabled(entry, features) && /\[RENDER:|@@render_(?:before|after)/.test(entry.comment + '\n' + entry.content)));
 }

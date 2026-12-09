@@ -44,13 +44,20 @@ button:focus-visible { outline: 2px solid var(--reader-accent); outline-offset: 
 :where(.mes_text) { font-family: var(--reader-font); font-size: var(--reader-size); line-height: var(--reader-leading); overflow-wrap: anywhere; }
 :where(.mes_text > div:not(.compat-prose):has(> p)) { padding: 24px 28px; }
 :where(.mes_text > div:not(.compat-prose):has(> p) > p) { text-indent: var(--reader-indent, 0); }
-#chat > .mes:not(:nth-last-child(-n+4)):not(:focus-within) > .compat-defer-paint {
+#chat > .mes:not(:nth-last-child(-n+6)):not(:focus-within) > .compat-defer-paint {
     content-visibility: auto;
     contain-intrinsic-block-size: auto var(--compat-row-estimate, 120px);
 }
+.mes_text.compat-dehydrated { min-block-size: var(--compat-row-estimate, 120px); }
 .compat-stream-status { margin: 0; padding: 0 28px 16px; font-size: 12px; color: var(--reader-muted); }
 .mes_text > p { padding: 18px 24px; margin: 0; }
-.mes_text > .compat-deferred-author { min-block-size: 112px; display: grid; align-content: center; color: var(--reader-muted); }
+.mes_text > .compat-deferred-author {
+    display: flex; align-items: center; justify-content: center; width: 100%; min-block-size: 64px;
+    padding: 14px 20px; border: 0; border-top: 1px dashed var(--reader-border);
+    background: color-mix(in srgb, var(--reader-selection) 45%, transparent);
+    color: var(--reader-muted); font: 13px/1.5 system-ui, sans-serif; cursor: pointer;
+}
+.mes_text > .compat-deferred-author:hover { background: var(--reader-selection); color: var(--reader-text); }
 .compat-message-frame { width: 100%; height: 240px; border: 0; display: block; }
 .compat-script { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; display: block; background: transparent; z-index: 30; clip-path: var(--tipsy-script-clip, inset(50%)); }
 .compat-script[data-tipsy-floating-zoom]:not(:fullscreen) { transform-origin: top left; scale: var(--tipsy-floating-scale, 1); translate: var(--tipsy-floating-translate, none); }

@@ -8,6 +8,7 @@ import { DEFAULT_CONTEXT_TOKENS, DEFAULT_RESPONSE_TOKENS } from '../../core/gene
 import { scopedVariableStore, resolveMergedVariables, getScopedVariables } from '../scoped-variable-store';
 import { CompatibilityConnectionChangedError } from '../../compatibility/runtime-client';
 import type { PromptInjection } from '../../compatibility/contracts';
+import { helperRenderDepth, preloadsMessageHtml } from '../../compatibility/render-settings';
 import { readExtensionVariables } from '../../compatibility/extension-variables';
 import type { AssembledPromptResult, NormalizedCharacterCard } from '../../types';
 import type { AssemblePromptInput } from '../../pipeline/prompt-assembler';
@@ -281,12 +282,16 @@ async function renderMessageTemplateBatch(): Promise<void> {
                 inputKey = key;
             }
         };
+        const renderDepth = helperRenderDepth(schemaRegistryStore.getState().values['helper.render_depth']);
         for (const node of getActiveChatMessages()) {
             if (workspaceStore.getState().activeChatId !== session) break;
             const activeMessages = getActiveChatMessages();
             if (!activeMessages.some(item => item.id === node.id)) continue;
             const features = normalizeTemplateFeatures(readExtensionVariables(scopedVariableStore.getState().extension, 'EjsTemplate'));
-            if (features.depth_limit >= 0 && activeMessages.length - 1 - node.floor > features.depth_limit) {
+            const outsideDepth = features.depth_limit >= 0
+                ? activeMessages.length - 1 - node.floor > features.depth_limit
+                : !preloadsMessageHtml(node.floor, activeMessages.length, renderDepth);
+            if (outsideDepth) {
                 if (messageTemplateCache.delete(node.id)) changed = true;
                 continue;
             }

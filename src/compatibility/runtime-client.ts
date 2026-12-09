@@ -65,7 +65,7 @@ let sequence = 0;
 const pending = new Map<number, { resolve(value: RuntimeResult): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
 let lastSnapshot: CompatSnapshot | undefined;
 const documentResources = new WeakMap<Window, { documentId: string; resources: SessionResources }>();
-function deltaSnapshot(forceVariables = false): CompatSnapshotDelta {
+function deltaSnapshot(forceVariables = false, forceMessageSync = false): CompatSnapshotDelta {
     const next = host!.snapshot();
     const previous = lastSnapshot;
     lastSnapshot = next;
@@ -80,7 +80,7 @@ function deltaSnapshot(forceVariables = false): CompatSnapshotDelta {
         mvuSettings: next.mvuSettings,
         ...(previous?.extensions === next.extensions ? {} : { extensions: next.extensions }),
         ...(previous?.assembledMessages === next.assembledMessages ? {} : { assembledMessages: next.assembledMessages }),
-        order: next.messages.map(m => m.id), messages: next.messages.filter(message => forceVariables || !previousMessages.has(message)),
+        order: next.messages.map(m => m.id), messages: next.messages.filter(message => forceMessageSync || !previousMessages.has(message)),
         scopes: Object.fromEntries(Object.entries(next.scopes).filter(([scope, value]) => forceVariables || previous?.scopes[scope as keyof CompatSnapshot['scopes']] !== value)),
         ...(forceVariables || previous?.scriptVariables !== next.scriptVariables ? { scriptVariables: next.scriptVariables } : {}),
         ...(forceVariables || previous?.extensionVariables !== next.extensionVariables ? { extensionVariables: next.extensionVariables } : {}),
@@ -332,7 +332,7 @@ export function connectCompatibilityFrame(win: Window, session: string): () => v
             }
         } catch (error) {
             if (endpoint === target && binding.session === requestSession) win.postMessage({ kind: 'compat:reply', token: target.token, id: data.id, error: error instanceof Error ? error.message : String(error), errorName: error instanceof Error ? error.name : 'Error',
-                ...((host.snapshot().branchEpoch ?? 0) === binding.branchEpoch && { delta: deltaSnapshot(true) }) }, compatibilityOrigin);
+                ...((host.snapshot().branchEpoch ?? 0) === binding.branchEpoch && { delta: deltaSnapshot(true, true) }) }, compatibilityOrigin);
             if (data.method === 'legacy.commitOpening') setTimeout(() => { if (endpoint === binding) resetCompatibilityBranch(); }, 0);
         }
     };
