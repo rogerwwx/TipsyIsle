@@ -109,7 +109,7 @@ export function CompatibilityChat({ session, visible = true, readingActive = tru
     const publishView = () => frame.current?.contentWindow?.postMessage({ kind: 'compat:view', visible, readingActive, session,
         readingBookmark: visible ? readReadingBookmark(session) : undefined }, compatibilityOrigin);
     useEffect(publishView, [visible, readingActive, session]);
-    const panelOverlay = extensionPanel && !visible;
+    const panelOverlay = extensionPanel;
     const frameVisible = visible || extensionPanel || popupOpen;
     if (stopped) return null;
     if (failure) return <div role="alert" className="ttm-compatibility-error">
@@ -119,7 +119,7 @@ export function CompatibilityChat({ session, visible = true, readingActive = tru
     const preparing = readySession !== session;
     return <>{preparing && !popupOpen && <div className="ttm-compatibility-loading-cover"><CompatibilityLoading key={`${session}:${epoch}`} stage={startupStage} /></div>}
         {extensionPanel && <button type="button" className="ttm-btn-secondary ttm-extension-panel-close" onClick={closeExtensionPanel}>返回聊天</button>}
-        {popupOpen && visible && <div className="ttm-compatibility-chat" aria-hidden="true" />}
+        {(popupOpen || panelOverlay) && visible && <div className="ttm-compatibility-chat" aria-hidden="true" />}
         {visible && !preparing && <CompatibilityFilms key={`${session}:${epoch}`} frame={frame} session={session} showStage={!popupOpen} />}
         <iframe key={epoch} ref={frame} hidden={!frameVisible} style={!frameVisible ? { display: 'none' } : undefined} aria-hidden={(preparing && !popupOpen) || !frameVisible} {...(preparing && !popupOpen ? { inert: '', tabIndex: -1 } : {})} onLoad={() => {
         publishPresentation();

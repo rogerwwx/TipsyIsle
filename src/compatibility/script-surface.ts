@@ -1,3 +1,4 @@
+import { hasVisibleBackdrop, type OverlayCheckStyle } from './extension-overlay';
 import { installFloatingGestures } from './floating-gestures';
 
 export function usesLocalScriptDocument(source: string): boolean {
@@ -38,13 +39,40 @@ function shadowOutset(shadow: string) {
     return { left, top, right, bottom };
 }
 
-export function exposeScriptSurface(frame: HTMLIFrameElement): () => void {
+export interface ScriptSurfaceRect {
+    left: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+}
+
+/** Checks whether a script element renders an opaque secondary page or center-covering panel. */
+export function isCoveringScriptElement(
+    style: Pick<OverlayCheckStyle, 'backgroundColor' | 'backgroundImage' | 'backdropFilter'>,
+    rect: ScriptSurfaceRect,
+    viewport: { width: number; height: number },
+): boolean {
+    if (viewport.width < 100 || viewport.height < 100) return false;
+    if (!hasVisibleBackdrop(style)) return false;
+    if (rect.width >= viewport.width * 0.7 && rect.height >= viewport.height * 0.6) return true;
+    const straddlesCenter = rect.left < viewport.width * 0.5 && rect.right > viewport.width * 0.5;
+    return straddlesCenter && rect.width >= Math.min(viewport.width * 0.7, 300) && rect.height >= viewport.height * 0.65 && rect.bottom > viewport.height - 64;
+}
+
+export function exposeScriptSurface(frame: HTMLIFrameElement, onOverlayChange?: (covering: boolean) => void): () => void {
     const win = frame.contentWindow as (Window & typeof globalThis) | null;
     const doc = frame.contentDocument;
     if (!win || !doc) return () => {};
     const gestures = installFloatingGestures(frame, win);
     let stopped = false;
     let timer = 0;
+    let lastCovering = false;
+    const reportCovering = (covering: boolean) => {
+        if (covering === lastCovering) return;
+        lastCovering = covering;
+        onOverlayChange?.(covering);
+    };
     const clipProperty = '--tipsy-script-clip';
     let clipping = 'inset(50%)';
     const applyClipping = () => {
@@ -55,11 +83,13 @@ export function exposeScriptSurface(frame: HTMLIFrameElement): () => void {
         if (stopped) return;
         if (frame.matches(':fullscreen') || doc.fullscreenElement) {
             frame.inert = false;
+            reportCovering(true);
             return;
         }
         const regions: string[] = [];
         const width = frame.clientWidth, height = frame.clientHeight;
         let fullSurface = false;
+        let covering = false;
         for (const element of doc.body?.querySelectorAll('*') ?? []) {
             if (['SCRIPT', 'STYLE', 'LINK', 'META'].includes(element.tagName)) continue;
             const style = win.getComputedStyle(element);
@@ -69,6 +99,13 @@ export function exposeScriptSurface(frame: HTMLIFrameElement): () => void {
             if (element.checkVisibility && !element.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) continue;
             const rect = element.getBoundingClientRect();
             if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= width || rect.top >= height) continue;
+            if (element !== doc.body && element !== doc.documentElement && isCoveringScriptElement({
+                backgroundColor: style.backgroundColor,
+                backgroundImage: style.backgroundImage,
+                backdropFilter: style.backdropFilter,
+            }, rect, { width, height })) {
+                covering = true;
+            }
             if (rect.left <= 0 && rect.top <= 0 && rect.right >= width && rect.bottom >= height) {
                 // A fitted iframe already limits the hit area. A redundant clip cuts off its own shadow.
                 fullSurface = true;
@@ -84,6 +121,7 @@ export function exposeScriptSurface(frame: HTMLIFrameElement): () => void {
         clipping = fullSurface ? 'none' : regions.length ? `path('${regions.join('')}')` : 'inset(50%)';
         applyClipping();
         frame.inert = !fullSurface && !regions.length;
+        reportCovering(covering);
     };
     const schedule = () => { if (!stopped && !timer) timer = window.setTimeout(update, 32); };
     const observer = new MutationObserver(schedule);
@@ -107,6 +145,7 @@ export function exposeScriptSurface(frame: HTMLIFrameElement): () => void {
         frame.ownerDocument.removeEventListener('fullscreenchange', refresh);
         doc.removeEventListener('fullscreenchange', refresh);
         gestures.dispose();
+        reportCovering(false);
         for (const event of ['resize', 'scroll', 'transitionend', 'animationend']) win.removeEventListener(event, schedule, true);
     };
 }

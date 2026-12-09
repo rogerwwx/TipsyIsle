@@ -147,16 +147,38 @@ export function AdaptiveWorkspaceApp() {
     useLayoutEffect(() => {
         if (!workspaceReady) return;
         const bars = document.querySelectorAll<HTMLElement>('.ttm-composer-quickbar, .ttm-composer-hint');
-        const measure = () => bars.forEach(bar => {
-            const value = `${bar.scrollHeight}px`;
-            if (bar.style.getPropertyValue('--expanded-height') !== value) bar.style.setProperty('--expanded-height', value);
-        });
+        const measure = () => {
+            bars.forEach(bar => {
+                const value = `${bar.scrollHeight}px`;
+                if (bar.style.getPropertyValue('--expanded-height') !== value) bar.style.setProperty('--expanded-height', value);
+            });
+            const conversation = document.querySelector<HTMLElement>('.ttm-active-conversation');
+            const composerRow = document.querySelector<HTMLElement>('.ttm-active-conversation > .ttm-composer > .ttm-composer-row');
+            if (conversation && composerRow) {
+                const clearance = `${Math.ceil(composerRow.getBoundingClientRect().height) + 16}px`;
+                if (conversation.style.getPropertyValue('--ti-composer-clearance') !== clearance) {
+                    conversation.style.setProperty('--ti-composer-clearance', clearance);
+                }
+            }
+            const appRoot = document.querySelector<HTMLElement>('.ttm-app-root');
+            const mobileNav = document.querySelector<HTMLElement>('.ttm-mobile-navbar');
+            if (appRoot && mobileNav) {
+                const navHeight = `${Math.ceil(mobileNav.getBoundingClientRect().height)}px`;
+                if (appRoot.style.getPropertyValue('--ti-mobile-nav-height') !== navHeight) {
+                    appRoot.style.setProperty('--ti-mobile-nav-height', navHeight);
+                }
+            }
+        };
         const observer = new ResizeObserver(measure);
         const mutations = new MutationObserver(measure);
         bars.forEach(bar => { observer.observe(bar); mutations.observe(bar, { subtree: true, childList: true, characterData: true }); });
+        const composerRow = document.querySelector<HTMLElement>('.ttm-active-conversation > .ttm-composer > .ttm-composer-row');
+        const mobileNav = document.querySelector<HTMLElement>('.ttm-mobile-navbar');
+        if (composerRow) observer.observe(composerRow);
+        if (mobileNav) observer.observe(mobileNav);
         measure();
         return () => { observer.disconnect(); mutations.disconnect(); };
-    }, [workspaceReady, state.activeChatId]);
+    }, [workspaceReady, state.activeChatId, state.sessionKind, homeOpen, nightShelf, mobileTab]);
     const [initializationError, setInitializationError] = useState('');
     const [inspectorTab, setInspectorTab] = useState<InspectorTab>('schema-settings');
     const [mobileTab, setMobileTab] = useState<WorkspaceTab>('chat');
@@ -247,11 +269,12 @@ export function AdaptiveWorkspaceApp() {
     useNativeNavigation(() => {
         if (assetMenu) { setAssetMenu(null); return true; }
         if (storyConversationAnchor) { setStoryConversationAnchor(undefined); return true; }
+        if (extensionPanel) { setExtensionPanel(false); return true; }
         if (deleteSelection && mobileTab === 'characters') { setDeleteSelection(null); return true; }
         if (historyOpen || toolsOpen) { setHistoryOpen(false); setToolsOpen(false); return true; }
         if (mobileTab === 'free') { showHome(); return true; }
         if (inspectorOpen || mobileTab !== 'chat') { closeInspector(); return true; }
-        if (reading) { restoreReadingControls(); return true; }
+        if (!reading) { compactReadingControls(); return true; }
         if (compactLayout && isFree && !homeOpen) { showNightList(); return true; }
         return false;
     });
@@ -259,16 +282,17 @@ export function AdaptiveWorkspaceApp() {
         const onEscape = (event: KeyboardEvent) => {
             if (event.key !== 'Escape' || event.defaultPrevented) return;
             if (storyConversationAnchor) { setStoryConversationAnchor(undefined); storyConversationAnchor.focus({ preventScroll: true }); return; }
+            if (extensionPanel) { setExtensionPanel(false); return; }
             if (deleteSelection && !deleteAsset && !inspectorVisible && (compactLayout ? mobileTab === 'characters' : !nightShelf)) {
                 event.preventDefault(); setDeleteSelection(null); return;
             }
-            restoreReadingControls();
+            compactReadingControls();
             setInspectorOpen(false); setHistoryOpen(false); setToolsOpen(false);
             if (mobileTab !== 'free') setMobileTab('chat');
         };
         window.addEventListener('keydown', onEscape);
         return () => window.removeEventListener('keydown', onEscape);
-    }, [storyConversationAnchor, deleteSelection, deleteAsset, inspectorVisible, compactLayout, mobileTab, nightShelf, restoreReadingControls]);
+    }, [storyConversationAnchor, extensionPanel, deleteSelection, deleteAsset, inspectorVisible, compactLayout, mobileTab, nightShelf, compactReadingControls]);
     const [archivedChats, setArchivedChats] = useState<Awaited<ReturnType<typeof listArchivedChats>>>([]);
     const [archivesLoaded, setArchivesLoaded] = useState(false);
     const [archiveRefresh, setArchiveRefresh] = useState(0);
@@ -317,7 +341,7 @@ export function AdaptiveWorkspaceApp() {
         const currentId = workspaceStore.getState().activeChatId;
         await startFreeChat();
         if (workspaceStore.getState().activeChatId === currentId) return false;
-        restoreReadingControls(); setSidebarCollapsed(false); resumeConversation(); setHistoryOpen(false); setToolsOpen(false);
+        compactReadingControls(); setSidebarCollapsed(false); resumeConversation(); setHistoryOpen(false); setToolsOpen(false);
         return true;
     }, false);
     const openNightChat = (id: string) => void runUiAction('打开夜灯会话', async () => {
@@ -618,9 +642,11 @@ export function AdaptiveWorkspaceApp() {
         onDelete={ids => removeChats(ids, 'character')}
         onSave={(anchor, mode) => setStorySave({ anchor, mode })} />;
 
+    const inChatView = !showingHome && !showingNightEmpty && mobileTab === 'chat';
+
     return (
         <div
-            className={`ttm-app-root ${inspectorOpen ? 'has-inspector' : ''} ${sidebarCollapsed ? 'is-focused' : ''} ${reading && !showingHome && mobileTab === 'chat' ? 'is-reading' : ''}${skinWallpaper ? ' has-skin-wallpaper' : ''}`}
+            className={`ttm-app-root ${inspectorOpen ? 'has-inspector' : ''} ${sidebarCollapsed ? 'is-focused' : ''} ${inChatView ? 'is-chat-view' : ''} ${reading && inChatView ? 'is-reading' : ''}${skinWallpaper ? ' has-skin-wallpaper' : ''}`}
             data-mobile-tab={mobileTab}
         >
             {skinWallpaper && <div className="ttm-skin-wallpaper" data-ti-shell="wallpaper" aria-hidden="true" {...{ inert: '' }} style={skinWallpaper} />}
@@ -713,7 +739,7 @@ export function AdaptiveWorkspaceApp() {
 
                     {hasChat && <ConversationComposer skin={skin} state={state} activeMessages={activeMessages} isFree={isFree} canPlay={canPlay}
                         needsConnection={needsConnection} reading={reading} compactLayout={compactLayout} toolsOpen={toolsOpen}
-                        setToolsOpen={setToolsOpen} onOpenExtension={() => setExtensionPanel(true)} extensionFloors={extensionFloors} setExtensionFloors={setExtensionFloors} restoreReadingControls={restoreReadingControls}
+                        setToolsOpen={setToolsOpen} onOpenExtension={() => setExtensionPanel(true)} extensionFloors={extensionFloors} setExtensionFloors={setExtensionFloors} restoreReadingControls={restoreReadingControls} compactReadingControls={compactReadingControls}
                         scriptButtons={composer.scriptButtons} extensionMenu={composer.extensionMenu} activeQuickReplies={composer.activeQuickReplies} shellParts={shellParts}
                         draft={composer.draft} onDraftChange={composer.editDraft} onSend={composer.send} />}
                     </div>

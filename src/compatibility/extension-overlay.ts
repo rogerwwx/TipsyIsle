@@ -40,7 +40,7 @@ function hasVisibleBackgroundColor(color: string): boolean {
     return true;
 }
 
-function hasVisibleBackdrop(style: OverlayCheckStyle): boolean {
+export function hasVisibleBackdrop(style: Pick<OverlayCheckStyle, 'backgroundColor' | 'backgroundImage' | 'backdropFilter'>): boolean {
     if (hasVisibleBackgroundColor(style.backgroundColor)) return true;
     if (style.backgroundImage && style.backgroundImage !== 'none') return true;
     if (style.backdropFilter && style.backdropFilter !== 'none') return true;

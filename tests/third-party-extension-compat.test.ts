@@ -8,6 +8,7 @@ import {
 } from '../src/compatibility/world-info-helpers';
 import { installHostFetch } from '../src/compatibility/host-fetch';
 import { isBlockingExtensionOverlay } from '../src/compatibility/extension-overlay';
+import { isCoveringScriptElement } from '../src/compatibility/script-surface';
 import { requestWorldbook } from '../src/compatibility/worldbook-host';
 import { workspaceStore } from '../src/store/workspace-store';
 import { extensionModule } from '../server/extension-modules.mjs';
@@ -188,5 +189,26 @@ describe('third-party SillyTavern extension compatibility (RUBY / world-info / o
         expect(isBlockingExtensionOverlay({ tagName: 'DIV' }, { ...baseStyle, zIndex: '0' }, { width: 390, height: 844 }, mobileViewport)).toBe(false);
         expect(isBlockingExtensionOverlay({ tagName: 'DIV' }, { ...baseStyle, zIndex: '-1' }, { width: 390, height: 844 }, mobileViewport)).toBe(false);
         expect(isBlockingExtensionOverlay({ tagName: 'DIV' }, { ...baseStyle, zIndex: 'auto' }, { width: 390, height: 844 }, mobileViewport)).toBe(false);
+    });
+
+    it('detects opaque script subpages and center-covering plugin panels while ignoring floating bubbles and sidebars', () => {
+        const opaqueStyle = {
+            backgroundColor: 'rgb(20, 24, 34)',
+            backgroundImage: 'none',
+            backdropFilter: 'none',
+        };
+        const mobileViewport = { width: 390, height: 844 };
+        const desktopViewport = { width: 1280, height: 800 };
+
+        // Fullscreen / large script subpage on mobile -> true
+        expect(isCoveringScriptElement(opaqueStyle, { left: 0, right: 390, bottom: 844, width: 390, height: 844 }, mobileViewport)).toBe(true);
+        // Centered phone-sized secondary page overlapping composer on desktop -> true
+        expect(isCoveringScriptElement(opaqueStyle, { left: 450, right: 830, bottom: 780, width: 380, height: 700 }, desktopViewport)).toBe(true);
+        // Small floating toggle button -> false
+        expect(isCoveringScriptElement(opaqueStyle, { left: 16, right: 72, bottom: 720, width: 56, height: 56 }, mobileViewport)).toBe(false);
+        // Transparent full-screen wrapper -> false
+        expect(isCoveringScriptElement({ ...opaqueStyle, backgroundColor: 'transparent' }, { left: 0, right: 390, bottom: 844, width: 390, height: 844 }, mobileViewport)).toBe(false);
+        // Right-docked sidebar widget on desktop -> false
+        expect(isCoveringScriptElement(opaqueStyle, { left: 940, right: 1260, bottom: 780, width: 320, height: 700 }, desktopViewport)).toBe(false);
     });
 });

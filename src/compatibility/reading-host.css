@@ -15,7 +15,7 @@ html, body { margin: 0; background: transparent; color: var(--reader-text); font
 html { scrollbar-color: var(--reader-muted) transparent; scrollbar-width: thin; }
 * { box-sizing: border-box; }
 ::selection { background: var(--reader-selection); }
-#chat { padding: 32px 36px; }
+#chat { padding: 32px 36px 96px; }
 .mes { margin: 0 auto 24px; max-width: var(--reader-width); min-width: 0; }
 .mes_text, .compat-stream-body { border: 1px solid var(--reader-border); border-radius: var(--reader-radius); background: var(--reader-surface); overflow: hidden; min-width: 0; }
 .mes_text, .compat-prose, .compat-stream-body { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
@@ -85,7 +85,7 @@ button:focus-visible { outline: 2px solid var(--reader-accent); outline-offset: 
 :root[data-layout=im-messenger] .mes.is-user { margin-right: 0; }
 :root[data-layout=im-messenger] .mes.is-assistant { margin-left: 0; }
 @media (max-width: 600px) {
-    #chat { padding: 20px 16px; }
+    #chat { padding: 20px 16px 88px; }
     .mes > header { gap: 8px; }
     .compat-prose { padding: 18px 16px; }
     :where(.mes_text > div:not(.compat-prose):has(> p)) { padding: 18px 16px; }

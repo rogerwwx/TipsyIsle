@@ -29,6 +29,7 @@ interface ConversationComposerProps {
     extensionFloors: boolean;
     setExtensionFloors: (enabled: boolean) => void;
     restoreReadingControls: () => void;
+    compactReadingControls?: () => void;
     scriptButtons: ReturnType<typeof getCompatibilityScriptButtons>;
     extensionMenu: ReturnType<typeof getCompatibilityExtensionMenu>;
     activeQuickReplies: { set: string; id: number; title?: string; label?: string; menu: ReturnType<typeof quickReplyContextItems> }[];
@@ -40,7 +41,7 @@ interface ConversationComposerProps {
 
 export function ConversationComposer({
     skin, state, activeMessages, isFree, canPlay, needsConnection, reading,
-    compactLayout, toolsOpen, setToolsOpen, onOpenExtension, extensionFloors, setExtensionFloors, restoreReadingControls, scriptButtons, extensionMenu,
+    compactLayout, toolsOpen, setToolsOpen, onOpenExtension, extensionFloors, setExtensionFloors, restoreReadingControls, compactReadingControls, scriptButtons, extensionMenu,
     activeQuickReplies, shellParts, draft, onDraftChange, onSend,
 }: ConversationComposerProps) {
     return (
@@ -53,7 +54,7 @@ export function ConversationComposer({
             {!isFree && (scriptButtons.length > 0 || activeQuickReplies.length > 0 || extensionMenu.length > 0) && <div className="ttm-composer-quickbar ttm-composer-shortcuts" role="group" aria-label="快捷功能" data-ti-shell="composer-controls">
                 {extensionMenu.map(button => <button type="button" key={button.id} className="ttm-btn-secondary" disabled={!canPlay}
                     onClick={() => {
-                        setToolsOpen(false); onOpenExtension();
+                        setToolsOpen(false); compactReadingControls?.(); onOpenExtension();
                         void runUiAction(button.name, () => commandCompatibilityRuntime('extensionMenu', [button.id], true), {});
                     }}>{button.name}</button>)}
                 {scriptButtons.map((button, index) => <button key={`${button.id}:${index}`} type="button" className="ttm-btn-secondary" disabled={!canPlay || state.isGenerating || state.helperGenerationCount > 0}
@@ -72,7 +73,23 @@ export function ConversationComposer({
             {!isFree && <MvuRepairPanel disabled={state.isGenerating || state.helperGenerationCount > 0 || activeMessages.at(-1)?.role !== 'assistant'} />}
             </div>
             <div className="ttm-composer-row" data-ti-shell="composer-row">
-                {reading && <button type="button" className="ttm-icon-btn ttm-expand-composer" aria-label="展开会话操作" title="展开会话操作" onClick={restoreReadingControls}><Icon name="more" /></button>}
+                <button
+                    type="button"
+                    className={`ttm-icon-btn ttm-expand-composer${reading === false ? ' is-active' : ''}`}
+                    aria-expanded={reading === false}
+                    aria-label={reading === false ? '收起扩展菜单' : '展开扩展菜单'}
+                    title={reading === false ? '收起扩展菜单' : '展开扩展菜单'}
+                    onClick={() => {
+                        if (reading === false) {
+                            setToolsOpen(false);
+                            compactReadingControls?.();
+                        } else {
+                            restoreReadingControls();
+                        }
+                    }}
+                >
+                    <Icon name="more" />
+                </button>
                 <div className="ttm-skin-input-tools" data-ti-area="input-before">{shellParts('input-before')}</div>
                 <ChatComposerInput
                     id="tipsy-chat-composer"

@@ -2499,9 +2499,10 @@ function installApi(win: any, floor?: number, scriptId?: string, localScriptDocu
     const childPopupApi = popupApi(win);
     cleanups.add(() => disposePopups(win));
     if (scriptId && win.frameElement) {
-        const expose = () => { if (!disposed) cleanups.add(exposeScriptSurface(win.frameElement)); };
+        const frameEl = win.frameElement;
+        const expose = () => { if (!disposed) cleanups.add(exposeScriptSurface(frameEl as HTMLIFrameElement, covering => setScriptOverlay(frameEl, covering))); };
         win.addEventListener('DOMContentLoaded', expose, { once: true });
-        cleanups.add(() => win.removeEventListener('DOMContentLoaded', expose));
+        cleanups.add(() => { win.removeEventListener('DOMContentLoaded', expose); setScriptOverlay(frameEl, false); });
     }
     if (floor !== undefined) cleanups.add(observeReadingActivity(win, readingActivity));
     cleanups.add(observeSyncInteraction(win));
@@ -3649,19 +3650,33 @@ async function switchCompatibilitySession(next: CompatSnapshot, scripts: CardScr
 const hostBodyContainers = new Set<Element>([root, extensionMenu, extensionMenuButton, extensionTopBar, composerMount, extensionSettingsMount]);
 let nativePopupVisible = false;
 let extensionOverlayVisible = false;
+const coveringScriptFrames = new Set<Element>();
 let lastPublishedOverlay = false;
 function publishOverlayVisibility() {
     document.documentElement.toggleAttribute('data-compat-popup', nativePopupVisible);
-    const visible = nativePopupVisible || extensionOverlayVisible;
+    const scriptOverlayVisible = [...coveringScriptFrames].some(el => el.isConnected);
+    const visible = nativePopupVisible || extensionOverlayVisible || scriptOverlayVisible;
     if (!snapshot?.session) return;
     if (visible === lastPublishedOverlay) return;
     lastPublishedOverlay = visible;
     outer.postMessage({ kind: 'compat:popup', session: snapshot.session, visible }, '*');
 }
+function setScriptOverlay(el: Element, covering: boolean) {
+    const had = coveringScriptFrames.has(el);
+    if (covering === had) return;
+    if (covering) coveringScriptFrames.add(el);
+    else coveringScriptFrames.delete(el);
+    publishOverlayVisibility();
+}
 function checkExtensionOverlay() {
     const viewport = { width: window.innerWidth, height: window.innerHeight };
     extensionOverlayVisible = [...document.body.children].some(el => {
         if (hostBodyContainers.has(el) || !(el instanceof HTMLElement)) return false;
+        if (el instanceof HTMLDialogElement) {
+            if (!el.open) return false;
+            const rect = el.getBoundingClientRect();
+            return viewport.width >= 100 && viewport.height >= 100 && rect.width >= viewport.width * 0.5 && rect.height >= viewport.height * 0.4;
+        }
         const style = window.getComputedStyle(el);
         if (el.checkVisibility && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
         return isBlockingExtensionOverlay(
@@ -3687,9 +3702,9 @@ const observedOverlays = new WeakSet<Element>();
 const overlayAttrObserver = new MutationObserver(checkExtensionOverlay);
 const observeExtensionChildren = () => {
     for (const el of document.body.children) {
-        if (hostBodyContainers.has(el) || observedOverlays.has(el) || el.tagName === 'IFRAME' || el.tagName === 'DIALOG') continue;
+        if (hostBodyContainers.has(el) || observedOverlays.has(el) || el.tagName === 'IFRAME') continue;
         observedOverlays.add(el);
-        overlayAttrObserver.observe(el, { attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+        overlayAttrObserver.observe(el, { attributes: true, attributeFilter: ['style', 'class', 'hidden', 'open'] });
     }
     checkExtensionOverlay();
 };
