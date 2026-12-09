@@ -619,15 +619,27 @@ export async function deleteChatMessage(messageId: string, internal = false): Pr
     }));
     if (deletedFloor === undefined || before.sessionKind === 'free') return;
     void tavernEventBus.emit('message_deleted', { messageId });
+    const afterDelete = workspaceStore.getState();
+    const needsRuntimeReload = deletedFloor === 0
+        || !afterDelete.activeLeafId
+        || before.activePresetId !== afterDelete.activePresetId
+        || before.inUsePreset?.id !== afterDelete.inUsePreset?.id
+        || before.storyCharacter?.id !== afterDelete.storyCharacter?.id
+        || !_.isEqual(before.activeLorebookIds, afterDelete.activeLorebookIds);
     if (!internal) {
-        try { await commandCompatibilityRuntime('event', ['message_deleted', deletedFloor]); }
+        try {
+            await commandCompatibilityRuntime('event', ['message_deleted', deletedFloor]);
+            if (!needsRuntimeReload) await commandCompatibilityRuntime('refreshRouteMemory');
+        }
         catch (error) { setStatusBanner(String(error)); }
     }
     const current = workspaceStore.getState();
     if (current.activeChatId !== before.activeChatId || current.branchEpoch !== before.branchEpoch) return;
-    workspaceStore.setState({ branchEpoch: (current.branchEpoch ?? 0) + 1 });
-    persistWorkspace();
-    if (!internal) resetCompatibilityBranch();
+    if (needsRuntimeReload) {
+        workspaceStore.setState({ branchEpoch: (current.branchEpoch ?? 0) + 1 });
+        persistWorkspace();
+        if (!internal) resetCompatibilityBranch();
+    }
     schedulePreview();
 }
 

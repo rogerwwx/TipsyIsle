@@ -438,9 +438,11 @@ export function installWorkspaceCompatibility(): void {
                 case 'chat.deleteMessages': return deleteHelperChatMessages(params.ids, params.options);
                 case 'chat.rotateMessages': return rotateHelperChatMessages(params.begin, params.middle, params.end, params.options);
                 case 'chat.delete': {
+                    const beforeEpoch = workspaceStore.getState().branchEpoch ?? 0;
                     const node = getActiveChatMessages().find(m => m.floor === Number(params.floor));
                     if (!node) throw new Error('消息楼层不存在');
-                    await deleteChatMessage(node.id, true); return true;
+                    await deleteChatMessage(node.id, true);
+                    return { reloaded: (workspaceStore.getState().branchEpoch ?? 0) !== beforeEpoch };
                 }
                 case 'chat.edit': {
                     window.dispatchEvent(new CustomEvent('tipsy-edit-message', { detail: { messageId: String(params.id ?? '') } }));

@@ -316,3 +316,16 @@ test('startup hydration slicing, bookmark lock release, preset cache, and single
     assert.match(codecSrc, /Object\.keys\(resolved\)\.length \? structuredClone\(resolved\) : \{\}/);
     assert.match(codecSrc, /topLevel && Object\.keys\(topLevel\)\.length \? structuredClone\(topLevel\) : \{\}/);
 });
+
+test('deleting a non-opening floor updates compat frame in place without bumping branchEpoch', async () => {
+    const [messageEdits, workspaceHost, frameEntry] = await Promise.all([
+        fs.readFile(new URL('../src/store/workspace/message-edits.ts', import.meta.url), 'utf8'),
+        fs.readFile(new URL('../src/compatibility/workspace-host.ts', import.meta.url), 'utf8'),
+        fs.readFile(new URL('../src/compatibility/frame-entry.ts', import.meta.url), 'utf8'),
+    ]);
+    assert.match(messageEdits, /const needsRuntimeReload = deletedFloor === 0[\s\S]*?if \(needsRuntimeReload\) \{[\s\S]*?branchEpoch:/);
+    assert.match(messageEdits, /if \(!needsRuntimeReload\) await commandCompatibilityRuntime\('refreshRouteMemory'\);/);
+    assert.match(workspaceHost, /case 'chat\.delete':[\s\S]*?return \{ reloaded: \(workspaceStore\.getState\(\)\.branchEpoch \?\? 0\) !== beforeEpoch \};/);
+    assert.match(frameEntry, /const result = await request\('chat\.delete', \{ floor \}\);[\s\S]*?await emit\(events\.MESSAGE_DELETED, floor\);/);
+    assert.match(frameEntry, /const floorShiftedWithFrame =/);
+});

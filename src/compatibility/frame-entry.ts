@@ -3196,7 +3196,18 @@ function buildMessageHeader(targetEl: HTMLElement, meta: MessageHeaderMeta): HTM
     };
     plugins.addEventListener('click', event => { if (!event.isTrusted) event.stopImmediatePropagation(); }, { capture: true });
     actionUpdates.push(updatePlugins); updatePlugins();
-    button('删除', () => request('chat.delete', { floor: meta.floor }));
+    button('删除', async () => {
+        const floor = currentNode()?.floor ?? meta.floor;
+        const targetSession = snapshot.session;
+        const result = await request('chat.delete', { floor });
+        if (result?.reloaded || snapshot.session !== targetSession) return;
+        helperWorldbookCache.clear();
+        worldInfoCache.clear();
+        const mark = captureCurrentReadingBookmark();
+        if (mark) publishReadingBookmark(mark);
+        await emit(events.MESSAGE_DELETED, floor);
+        if (baibaiRunning()) await emit(events.CHAT_CHANGED, snapshot.session);
+    });
     menu.append(toggle, actions); toolbar.append(menu); header.append(toolbar);
     menu.addEventListener('keydown', event => { if (event.key === 'Escape') { menu.open = false; toggle.focus(); } });
     return header;
@@ -3227,6 +3238,13 @@ function renderMessages(previous?: CompatSnapshot) {
     const activeIds = new Set(visibleMessages.map(message => message.id));
     for (const [id, row] of rows) {
         if (!activeIds.has(id)) { disposeRow(row.element); rows.delete(id); }
+    }
+    // 删楼导致分页窗口顶部补入较早楼层时，锚定当前可见行避免视口被上方占位顶偏。
+    const anchorBoundary = visibleMessages.length > 1 && !rows.has(visibleMessages[1].id)
+        ? (historyGateEl?.isConnected ? historyGateEl : rows.get(visibleMessages[0].id)?.element)
+        : undefined;
+    if (previous && anchorBoundary?.isConnected && !restoringBookmark && !bookmarkNeedsRestore && !followLatestLayout) {
+        restoreAnchors.push(preserveReadingAnchor(anchorBoundary));
     }
     let seenAssistantAfterOpening = hiddenCount > 0 && messages.slice(1, windowStart).some(item => item.role === 'assistant');
     for (const node of visibleMessages) {
@@ -3271,7 +3289,8 @@ function renderMessages(previous?: CompatSnapshot) {
             routeCount: node.routeCount ?? 1,
             isTerminal,
         };
-        if (old && !node.streamPreview && !streamViews.has(old.element) && old.swipe === node.activeSwipeIndex) {
+        const floorShiftedWithFrame = !!old && old.element.getAttribute('mesid') !== String(node.floor) && !!old.body.querySelector('iframe.compat-message-frame');
+        if (old && !node.streamPreview && !streamViews.has(old.element) && old.swipe === node.activeSwipeIndex && !floorShiftedWithFrame) {
             if (old.identity !== identity || old.avatar !== avatar || old.incomplete !== incomplete) {
                 old.element.setAttribute('mesid', String(node.floor));
                 old.element.toggleAttribute('data-can-retry', canRetry);
@@ -4237,6 +4256,8 @@ window.addEventListener('message', event => {
                 result.spresetApplied = out.applied;
                 result.spresetDeletedReasoningEffort = out.deletedReasoningEffort;
             } else if (data.command === 'refreshRouteMemory') {
+                helperWorldbookCache.clear();
+                worldInfoCache.clear();
                 if (baibaiRunning()) await emit(events.CHAT_CHANGED, snapshot.session);
             } else if (data.command === 'settle') {
                 settlementCommandId = data.id;
