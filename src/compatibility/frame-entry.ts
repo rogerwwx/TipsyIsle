@@ -1,4 +1,4 @@
-import { CHAT_DOM_WINDOW_STEP, INITIAL_CHAT_DOM_WINDOW, computeChatDomWindow, needsVueRuntime, preloadsMessageHtml } from './render-settings';
+import { CHAT_DOM_WINDOW_STEP, INITIAL_CHAT_DOM_WINDOW, chatDomWindowCursor, computeChatDomWindow, needsVueRuntime, preloadsMessageHtml } from './render-settings';
 import { contentHash } from '../pipeline/content-hash';
 import { createAvatarUrlCache } from './avatar-cache';
 import { storySpeakerName } from '../core/story-identity';
@@ -590,7 +590,7 @@ function restoreReadingPosition() {
     bookmarkNeedsRestore = false;
     if (restoringBookmark) {
         const targetNode = snapshotMessageById.get(restoringBookmark.messageId);
-        if (targetNode && !rows.has(targetNode.id) && ensureFloorInDomWindow(targetNode.floor)) {
+        if (targetNode && readingSwipeId(targetNode) === restoringBookmark.swipeId && !rows.has(targetNode.id) && ensureFloorInDomWindow(targetNode.floor)) {
             renderMessages();
         }
     }
@@ -613,14 +613,20 @@ function prepareReadingBookmark(value: unknown) {
 }
 const readingLayoutObserver = new ResizeObserver(() => { if (initialized && !switchingSession) restoreReadingPosition(); });
 readingLayoutObserver.observe(root);
-trackReadingBookmark(window, () => {
+function captureCurrentReadingBookmark(): ReadingBookmark | undefined {
     if (!showMessages || !readerActive || !initialized || switchingSession || bookmarkNeedsRestore || restoringBookmark || !window.innerHeight || !root.clientWidth) return;
     const messages = snapshot.messages;
-    return captureReadingBookmark(0, messages.length, index => rows.get(messages[index].id)?.element);
-}, bookmark => {
+    const { count, sourceIndex } = chatDomWindowCursor(messages.length, visibleTailCount);
+    return captureReadingBookmark(0, count, index => {
+        const node = messages[sourceIndex(index)];
+        return node ? rows.get(node.id)?.element : undefined;
+    });
+}
+function publishReadingBookmark(bookmark: ReadingBookmark) {
     lastRead = { session: snapshot.session, epoch: snapshot.branchEpoch, bookmark };
     outer.postMessage({ kind: 'compat:reading-bookmark', token, session: snapshot.session, bookmark }, '*');
-});
+}
+trackReadingBookmark(window, captureCurrentReadingBookmark, publishReadingBookmark);
 function reportReplyPosition() {
     readingFrame = 0;
     const lastMessage = snapshot?.messages.at(-1);
@@ -3762,6 +3768,8 @@ window.addEventListener('message', event => {
             bookmarkNeedsRestore = false;
             followLatestLayout = true;
             restoreReadingPosition();
+            const bookmark = captureCurrentReadingBookmark();
+            if (bookmark) publishReadingBookmark(bookmark);
             scheduleReadingPosition();
             return;
         }
@@ -3813,7 +3821,7 @@ window.addEventListener('message', event => {
         showMessages = data.visible === true;
         if (!showMessages) { for (const row of rows.values()) disposeRow(row.element); rows.clear(); historyGateEl?.remove(); expandedHistorySlots.length = 0; }
         else if (!wasVisible && initialized && !switchingSession && data.session === snapshot?.session) {
-            prepareReadingBookmark(data.readingBookmark);
+            if (!followLatestLayout) prepareReadingBookmark(lastRead?.session === snapshot.session && lastRead.epoch === snapshot.branchEpoch ? lastRead.bookmark : data.readingBookmark);
             renderMessages();
         }
         else if (readerActive && !wasReading && showMessages && initialized && !switchingSession) {

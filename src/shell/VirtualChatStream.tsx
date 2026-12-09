@@ -259,6 +259,12 @@ export function VirtualChatStream({
             explicitLatest.current = true;
             followEnd.current = true;
             container.scrollTo({ top: container.scrollHeight, behavior: 'instant' });
+            const rows = container.querySelectorAll<HTMLElement>(':scope > [data-message-id]');
+            const lastId = navigationRef.current.messages.at(-1)?.id;
+            if (lastId && rows[rows.length - 1]?.dataset.messageId === lastId) {
+                const mark = captureReadingBookmark(container.getBoundingClientRect().top, rows.length, index => rows[index]);
+                if (mark) writeReadingBookmark(chatId, mark);
+            }
             onReplyPosition('none');
             return;
         }

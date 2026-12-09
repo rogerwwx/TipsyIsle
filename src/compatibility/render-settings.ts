@@ -30,3 +30,20 @@ export function computeChatDomWindow(total: number, visibleTailCount: number): {
     const windowStart = Math.max(1, total - tail);
     return { windowStart, hiddenCount: Math.max(0, windowStart - 1) };
 }
+
+/** 将当前 DOM 窗口内的紧凑索引映射回完整消息数组索引（第 0 楼与末尾 visibleTailCount 楼）。 */
+export function chatDomWindowCursor(total: number, visibleTailCount: number): {
+    count: number;
+    windowStart: number;
+    hiddenCount: number;
+    sourceIndex: (renderedIndex: number) => number;
+} {
+    const { windowStart, hiddenCount } = computeChatDomWindow(total, visibleTailCount);
+    const count = hiddenCount > 0 ? 1 + (total - windowStart) : total;
+    return {
+        count,
+        windowStart,
+        hiddenCount,
+        sourceIndex: (renderedIndex: number) => (hiddenCount > 0 && renderedIndex > 0 ? windowStart - 1 + renderedIndex : renderedIndex),
+    };
+}

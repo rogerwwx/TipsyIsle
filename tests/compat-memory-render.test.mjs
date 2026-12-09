@@ -5,6 +5,7 @@ import {
     CHAT_DOM_WINDOW_STEP,
     DEFAULT_HELPER_RENDER_DEPTH,
     INITIAL_CHAT_DOM_WINDOW,
+    chatDomWindowCursor,
     computeChatDomWindow,
     effectiveHelperRenderDepth,
     helperRenderDepth,
@@ -12,6 +13,7 @@ import {
     preloadsMessageHtml,
 } from '../src/compatibility/render-settings.ts';
 import { createAvatarUrlCache, decodeImageDataUrl } from '../src/compatibility/avatar-cache.ts';
+import { captureReadingBookmark } from '../src/shell/reading-bookmark.ts';
 import { slimCharactersForCompat, slimPersonasForCompat } from '../src/compatibility/session-resources.ts';
 import {
     MIN_INTERN_STRING_CHARS,
@@ -239,4 +241,45 @@ test('templateUsesFaker gates @faker-js/faker loading to templates referencing f
 
     const runtimeSrc = await fs.readFile(new URL('../src/pipeline/template-runtime.ts', import.meta.url), 'utf8');
     assert.match(runtimeSrc, /templateUsesFaker\(source\)\s*\?\s*await loadTemplateFaker\(\)\s*:\s*peekTemplateFaker\(\)/);
+});
+
+test('captureReadingBookmark works across paginated DOM windows when older floors are folded', async () => {
+    const total = 120;
+    const messages = Array.from({ length: total }, (_, i) => ({
+        id: `msg-${i}`,
+        floor: i,
+        swipe: '0',
+    }));
+    const { windowStart, hiddenCount } = computeChatDomWindow(total, INITIAL_CHAT_DOM_WINDOW);
+    assert.equal(windowStart, 80);
+    assert.equal(hiddenCount, 79);
+
+    // 仅挂载第 0 楼与末尾 40 楼（80..119），模拟折叠区的 rows 为空。
+    const mounted = new Map();
+    const makeRow = (node, top, height) => ({
+        dataset: { messageId: node.id, readingSwipe: node.swipe },
+        getBoundingClientRect: () => ({ top, bottom: top + height, height, width: 600 }),
+    });
+    mounted.set(messages[0].id, makeRow(messages[0], -20000, 120));
+    for (let i = windowStart; i < total; i++) {
+        // 让第 118 楼处于视口顶部附近（top = -40, bottom = 360），第 119 楼在其下方
+        const top = (i - 118) * 400 - 40;
+        mounted.set(messages[i].id, makeRow(messages[i], top, 400));
+    }
+
+    // 复现旧缺陷：直接对全量 messages 二分查找会落入折叠区 undefined 并返回 undefined。
+    assert.equal(
+        captureReadingBookmark(0, messages.length, index => mounted.get(messages[index].id)),
+        undefined,
+    );
+
+    // 修复后：通过 chatDomWindowCursor 将查找范围映射到当前已挂载的 DOM 窗口。
+    const { count, sourceIndex } = chatDomWindowCursor(messages.length, INITIAL_CHAT_DOM_WINDOW);
+    const mark = captureReadingBookmark(0, count, index => mounted.get(messages[sourceIndex(index)].id));
+    assert.deepEqual(mark, { messageId: 'msg-118', swipeId: '0', offset: 40 });
+
+    // 验证 frame-entry.ts 已使用 chatDomWindowCursor 并在 latest-bottom 跳转后立即同步书签。
+    const frameEntry = await fs.readFile(new URL('../src/compatibility/frame-entry.ts', import.meta.url), 'utf8');
+    assert.match(frameEntry, /chatDomWindowCursor\(messages\.length,\s*visibleTailCount\)/);
+    assert.match(frameEntry, /publishReadingBookmark\(bookmark\)/);
 });

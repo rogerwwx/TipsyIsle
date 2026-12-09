@@ -18,8 +18,15 @@ export function preserveReadingAnchor(element: HTMLElement): () => void {
     const root = scroller === document.scrollingElement;
     const top = root ? 0 : scroller.getBoundingClientRect().top;
     const viewportHeight = root ? innerHeight : scroller.clientHeight;
-    const anchor = [...scroller.querySelectorAll<HTMLElement>('[data-stream-part], .ttm-msg-card, .mes')]
-        .find(item => item !== element && !element.contains(item) && !item.contains(element) && !!(element.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING) && item.getBoundingClientRect().top >= top && item.getBoundingClientRect().top < top + viewportHeight);
+    const candidates = [...scroller.querySelectorAll<HTMLElement>('[data-stream-part], .ttm-msg-card, .mes')]
+        .filter(item => item !== element && !element.contains(item) && !item.contains(element) && !!(element.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const anchor = candidates.find(item => {
+        const rect = item.getBoundingClientRect();
+        return rect.top >= top && rect.top < top + viewportHeight;
+    }) ?? candidates.find(item => {
+        const rect = item.getBoundingClientRect();
+        return rect.bottom > top && rect.top < top + viewportHeight;
+    });
     const before = anchor?.getBoundingClientRect().top;
     return () => {
         if (anchor?.isConnected && before !== undefined) scroller!.scrollTop += anchor.getBoundingClientRect().top - before;
